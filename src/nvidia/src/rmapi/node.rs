@@ -282,10 +282,16 @@ struct DmaMapExecPlan {
     flags: u32,
     kind_override: u32,
     virt_kind: u8,
-    turing_plus: bool,
+    kind_arch: memory::PteKindArch,
     dma_sparse: bool,
     mem: memory::Object,
     dma_va_slot: Option<(usize, Option<memory::DmaMapping>)>,
+}
+
+impl DmaMapExecPlan {
+    fn defers_commit(&self, engine: &dyn Engine) -> bool {
+        engine.defers_dma_map_commit(self.gpu) && self.map_len_aligned != 0
+    }
 }
 
 pub struct ControlNode<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
@@ -1969,16 +1975,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INVALID_ARGUMENT;
             }
         }
-        let turing_plus = self
+        let kind_arch = self
             .gpus
             .facts_mut(gpu)
-            .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+            .map_or(memory::PteKindArch::Legacy, |f| f.pte_kind_arch());
         // Checked before the VA reservation and the engine call: an empty backing (a compute
         // object's MMIO page) only ever maps as its own SMSKED_MESSAGE kind.
         if let Backing::Video { pte_kind, .. } = backing
             && memory::backing_is_empty(backing)
-            && !memory::empty_backing_kind_ok(
-                turing_plus,
+            && !memory::empty_backing_kind_ok_for_arch(
+                kind_arch,
                 flags,
                 kind_override,
                 pte_kind,
@@ -2040,7 +2046,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             flags,
             kind_override,
             virt_kind,
-            turing_plus,
+            kind_arch,
             dma_sparse,
             mem,
             dma_va_slot,
@@ -2558,15 +2564,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 pte_kind,
                 ..
             } => {
-                if let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
-                    plan.turing_plus,
-                    plan.flags,
-                    plan.kind_override,
-                    true,
-                    gpu_cacheable,
-                    pte_kind,
-                    plan.virt_kind,
-                ) {
+                if let Ok((pte_kind, read_only, volatile)) =
+                    memory::resolve_mapping_pte_attrs_for_arch(
+                        plan.kind_arch,
+                        plan.flags,
+                        plan.kind_override,
+                        true,
+                        gpu_cacheable,
+                        pte_kind,
+                        plan.virt_kind,
+                        false,
+                    )
+                {
                     engine.map_space_sysmem_with_flags(
                         plan.gpu,
                         plan.space_pdb,
@@ -2585,15 +2594,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             }
             Backing::UserPages { pages, .. } => {
-                if let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
-                    plan.turing_plus,
-                    plan.flags,
-                    plan.kind_override,
-                    true,
-                    false,
-                    0,
-                    plan.virt_kind,
-                ) {
+                if let Ok((pte_kind, read_only, volatile)) =
+                    memory::resolve_mapping_pte_attrs_for_arch(
+                        plan.kind_arch,
+                        plan.flags,
+                        plan.kind_override,
+                        true,
+                        false,
+                        0,
+                        plan.virt_kind,
+                        false,
+                    )
+                {
                     engine.map_space_sysmem_with_flags(
                         plan.gpu,
                         plan.space_pdb,
@@ -2611,15 +2623,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             }
             Backing::Video { pte_kind, .. } => {
-                if let Ok((kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
-                    plan.turing_plus,
+                let already_latched = self
+                    .classes
+                    .memory
+                    .is_force_compressed_map(plan.phys_gpu, backing);
+                if let Ok((kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs_for_arch(
+                    plan.kind_arch,
                     plan.flags,
                     plan.kind_override,
                     false,
                     true,
                     pte_kind,
                     plan.virt_kind,
+                    already_latched,
                 ) {
+                    let wants_latch = !plan.defers_commit(engine)
+                        && plan.kind_arch.is_turing_plus()
+                        && (plan.flags & memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP) != 0
+                        && memory::backing_can_force_compressed(backing)
+                        && !already_latched;
                     if (plan.va_aligned & 0xfff) != 0 || (plan.mem_off_aligned & 0xfff) != 0 {
                         status::INVALID_ARGUMENT
                     } else if plan.map_len_aligned != 0
@@ -2629,6 +2651,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             .is_none()
                     {
                         status::NO_MEMORY
+                    } else if wants_latch && !self.classes.memory.reserve_force_compressed_slot() {
+                        status::INSUFFICIENT_RESOURCES
                     } else if let Backing::Video {
                         offset,
                         scatter_id: 0,
@@ -3162,6 +3186,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     }
                 }
             }
+            if !plan.defers_commit(engine)
+                && plan.kind_arch.is_turing_plus()
+                && (plan.flags & memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP) != 0
+            {
+                let _ = self
+                    .classes
+                    .memory
+                    .latch_force_compressed_map(plan.phys_gpu, backing);
+            }
         } else {
             if plan.map_len_aligned != 0 {
                 let failed_unconfirmed = engine.take_last_map_unconfirmed(plan.gpu);
@@ -3472,18 +3505,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let out_attr = word(&block, 24);
                 let mut out_fmt = word(&block, 32);
                 // On Turing+ (GSP-RM) GPUs, choose exact uncompressed VRAM PTE kind matching
-                // 580.178.04 `memmgrChooseKind_TU102` / `memmgrChooseKindZ_TU102`.
+                // `memmgrChooseKind_TU102` + arch `memmgrChooseKindZ_{TU102,GB202,GB20B}`.
                 if st == status::OK
                     && matches!(class, memory::CLASS_VIDEO | memory::CLASS_VIRTUAL)
                     && (out_fmt == 0 || out_fmt == 0xfe)
                 {
-                    let is_turing_plus = self
+                    let kind_arch = self
                         .classes
                         .find(h_root, h_parent)
                         .and_then(|d| self.gpus.facts_mut(d.gpu_id))
-                        .is_some_and(|f| f.uses_gsp_rm());
-                    if is_turing_plus {
-                        let chosen = u32::from(crate::rmapi::gpu::choose_turing_vram_kind(
+                        .filter(|f| f.uses_gsp_rm())
+                        .map(|f| f.pte_kind_arch());
+                    if let Some(kind_arch) = kind_arch {
+                        let chosen = u32::from(crate::rmapi::gpu::choose_vram_kind_for_arch(
+                            kind_arch,
                             word(top, 0x30),
                             out_attr,
                         ));
