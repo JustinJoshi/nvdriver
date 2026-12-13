@@ -3977,7 +3977,18 @@ fn map_dma_ga10x(
     let mut written_pages = 0u64;
     let res: Result<(), u32> = match mem.backing {
         nv_rs_core::rmapi::memory::Backing::Video { pte_kind, .. } => {
-            let already_latched = node
+            // `virtual_mem.c:1304-1309` / `mem_mapper.c:108`: after backing and range admission,
+            // bit 30 latches `MEMDESC_FLAGS_MAP_FORCE_COMPRESSED_MAP` on compressible VRAM before
+            // `PAGE_KIND_OVERRIDE` validation (no-op for empty or uncompressed backings).
+            if (flags & nv_rs_core::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP) != 0
+                && let Err(st) = node
+                    .classes
+                    .memory
+                    .latch_force_compressed_map(mem.gpu, mem.backing)
+            {
+                return Err((st.0, 0, true));
+            }
+            let latched = node
                 .classes
                 .memory
                 .is_force_compressed_map(mem.gpu, mem.backing);
@@ -3990,7 +4001,7 @@ fn map_dma_ga10x(
                     true,
                     pte_kind,
                     dma_pte_kind,
-                    already_latched,
+                    latched,
                 )
             else {
                 return Err((ST_INVALID_ARGUMENT, 0, true));
@@ -4009,14 +4020,6 @@ fn map_dma_ga10x(
                 )
             {
                 return Err((ST_INVALID_ARGUMENT, 0, true));
-            }
-            let wants_latch = (flags
-                & nv_rs_core::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP)
-                != 0
-                && nv_rs_core::rmapi::memory::backing_can_force_compressed(mem.backing)
-                && !already_latched;
-            if wants_latch && !node.classes.memory.reserve_force_compressed_slot() {
-                return Err((nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0, 0, true));
             }
             // A compute object's MMIO page owns no frames: one SMSKED_MESSAGE PTE whose address
             // the GPU ignores (`kgrobjSetComputeMmio` describes it at `chid * 4 KiB`).
@@ -4299,23 +4302,13 @@ fn post_map_memory_dma(
     match map_dma_ga10x(node, g, &map, h_mem, flags, kind_override) {
         Ok(true) => {
             sync_dev_dir(node, client, map.binding);
-            let commit_st =
-                if let Some(st) = node.commit_pending_post_dma_map(os, engine, root, space_id) {
-                    st.0
-                } else {
-                    node.classes
-                        .bind_dma_map_space(client, h_dma, h_mem, map.va, root, space_id);
-                    0
-                };
-            if commit_st == 0
-                && (flags & nv_rs_core::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP) != 0
-            {
-                let _ = node
-                    .classes
-                    .memory
-                    .latch_force_compressed_map(map.mem.gpu, map.mem.backing);
+            if let Some(st) = node.commit_pending_post_dma_map(os, engine, root, space_id) {
+                Some(st.0)
+            } else {
+                node.classes
+                    .bind_dma_map_space(client, h_dma, h_mem, map.va, root, space_id);
+                Some(0)
             }
-            Some(commit_st)
         }
         Ok(false) => {
             node.abort_pending_post_dma_map(os, engine, 0, 0, false, true);
@@ -4770,14 +4763,6 @@ fn exec_mm_map(
         .and_then(|g| map_dma_ga10x(node, g, &map, op.h_phys, op.dma_flags, op.kind_override))
         .and_then(|mapped| {
             if mapped {
-                if (op.dma_flags & nv_rs_core::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP)
-                    != 0
-                {
-                    let _ = node
-                        .classes
-                        .memory
-                        .latch_force_compressed_map(map.mem.gpu, map.mem.backing);
-                }
                 Ok(())
             } else {
                 Err((ST_INVALID_ARGUMENT, 0, true))

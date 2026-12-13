@@ -2959,13 +2959,6 @@ impl<A: RmAlloc> Table<A> {
         self.force_compressed.iter().any(|&k| k == key)
     }
 
-    /// Reserves capacity for one additional `force_compressed` entry so latching after
-    /// hardware PTE installation succeeds cannot fail with OOM.
-    pub fn reserve_force_compressed_slot(&mut self) -> bool {
-        self.force_compressed
-            .reserve_total(self.force_compressed.len().saturating_add(1))
-    }
-
     /// Latches `MEMDESC_FLAGS_MAP_FORCE_COMPRESSED_MAP` on a compressible physical VRAM backing.
     /// Returns `Ok(true)` if newly inserted, `Ok(false)` if already latched or not a compressible
     /// VRAM backing, and `Err(INSUFFICIENT_RESOURCES)` if storage allocation fails.

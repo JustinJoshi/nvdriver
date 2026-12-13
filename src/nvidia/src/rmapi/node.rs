@@ -288,12 +288,6 @@ struct DmaMapExecPlan {
     dma_va_slot: Option<(usize, Option<memory::DmaMapping>)>,
 }
 
-impl DmaMapExecPlan {
-    fn defers_commit(&self, engine: &dyn Engine) -> bool {
-        engine.defers_dma_map_commit(self.gpu) && self.map_len_aligned != 0
-    }
-}
-
 pub struct ControlNode<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     pub server: Server<C, R, A>,
     pub gpus: GpuTable,
@@ -2623,59 +2617,71 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             }
             Backing::Video { pte_kind, .. } => {
-                let already_latched = self
-                    .classes
-                    .memory
-                    .is_force_compressed_map(plan.phys_gpu, backing);
-                if let Ok((kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs_for_arch(
-                    plan.kind_arch,
-                    plan.flags,
-                    plan.kind_override,
-                    false,
-                    true,
-                    pte_kind,
-                    plan.virt_kind,
-                    already_latched,
-                ) {
-                    let wants_latch = !plan.defers_commit(engine)
+                if (plan.va_aligned & 0xfff) != 0 || (plan.mem_off_aligned & 0xfff) != 0 {
+                    status::INVALID_ARGUMENT
+                } else if plan.map_len_aligned != 0
+                    && plan
+                        .va_aligned
+                        .checked_add(plan.map_len_aligned - 1)
+                        .is_none()
+                {
+                    status::NO_MEMORY
+                } else {
+                    // `virtual_mem.c:1304-1309`: after backing and range admission (nonzero span),
+                    // bit 30 latches `MEMDESC_FLAGS_MAP_FORCE_COMPRESSED_MAP` on compressible VRAM
+                    // before `PAGE_KIND_OVERRIDE` validation so a rejected override writes no PTEs
+                    // while preserving the source descriptor latch.
+                    if plan.map_len_aligned != 0
                         && plan.kind_arch.is_turing_plus()
                         && (plan.flags & memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP) != 0
-                        && memory::backing_can_force_compressed(backing)
-                        && !already_latched;
-                    if (plan.va_aligned & 0xfff) != 0 || (plan.mem_off_aligned & 0xfff) != 0 {
-                        status::INVALID_ARGUMENT
-                    } else if plan.map_len_aligned != 0
-                        && plan
-                            .va_aligned
-                            .checked_add(plan.map_len_aligned - 1)
-                            .is_none()
+                        && let Err(st) = self
+                            .classes
+                            .memory
+                            .latch_force_compressed_map(plan.phys_gpu, backing)
                     {
-                        status::NO_MEMORY
-                    } else if wants_latch && !self.classes.memory.reserve_force_compressed_slot() {
-                        status::INSUFFICIENT_RESOURCES
-                    } else if let Backing::Video {
-                        offset,
-                        scatter_id: 0,
-                        ..
-                    } = backing
-                    {
-                        engine.map_space_vram_with_flags(
-                            plan.gpu,
-                            plan.space_pdb,
-                            plan.va_aligned,
-                            offset.saturating_add(plan.mem_off_aligned),
-                            plan.map_len,
-                            kind,
-                            read_only,
-                            volatile,
-                            plan.dma_sparse,
-                        )
-                    } else {
-                        return self
-                            .map_dma_video_scatter(os, engine, plan, kind, read_only, volatile);
+                        return Ok(st);
                     }
-                } else {
-                    status::INVALID_ARGUMENT
+                    let latched = self
+                        .classes
+                        .memory
+                        .is_force_compressed_map(plan.phys_gpu, backing);
+                    if let Ok((kind, read_only, volatile)) =
+                        memory::resolve_mapping_pte_attrs_for_arch(
+                            plan.kind_arch,
+                            plan.flags,
+                            plan.kind_override,
+                            false,
+                            true,
+                            pte_kind,
+                            plan.virt_kind,
+                            latched,
+                        )
+                    {
+                        if let Backing::Video {
+                            offset,
+                            scatter_id: 0,
+                            ..
+                        } = backing
+                        {
+                            engine.map_space_vram_with_flags(
+                                plan.gpu,
+                                plan.space_pdb,
+                                plan.va_aligned,
+                                offset.saturating_add(plan.mem_off_aligned),
+                                plan.map_len,
+                                kind,
+                                read_only,
+                                volatile,
+                                plan.dma_sparse,
+                            )
+                        } else {
+                            return self.map_dma_video_scatter(
+                                os, engine, plan, kind, read_only, volatile,
+                            );
+                        }
+                    } else {
+                        status::INVALID_ARGUMENT
+                    }
                 }
             }
             _ => status::INVALID_ARGUMENT,
@@ -3185,15 +3191,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         }
                     }
                 }
-            }
-            if !plan.defers_commit(engine)
-                && plan.kind_arch.is_turing_plus()
-                && (plan.flags & memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP) != 0
-            {
-                let _ = self
-                    .classes
-                    .memory
-                    .latch_force_compressed_map(plan.phys_gpu, backing);
             }
         } else {
             if plan.map_len_aligned != 0 {

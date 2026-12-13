@@ -60,15 +60,26 @@ class Gb20xPteKinds(unittest.TestCase):
         args = [a.strip() for a in m.group(1).split(",") if a.strip()]
         self.assertEqual(args[5], "pte_kind", "backing kind of a system memory map")
 
-    def test_force_compressed_latch_wired_in_ga10x_and_mem_mapper(self):
+    def test_force_compressed_latch_wired_in_ga10x_and_dmabuf_unpin(self):
         video_arm = self.map_dma.split("nv_rs_core::rmapi::memory::Backing::Video", 1)[1]
+        latch_idx = video_arm.find("latch_force_compressed_map(mem.gpu, mem.backing)")
+        resolve_idx = video_arm.find("resolve_mapping_pte_attrs_for_arch(")
+        self.assertNotEqual(latch_idx, -1)
+        self.assertNotEqual(resolve_idx, -1)
+        self.assertLess(
+            latch_idx,
+            resolve_idx,
+            "latch must precede kind override validation (virtual_mem.c:1304-1329)",
+        )
         self.assertIn("is_force_compressed_map(mem.gpu, mem.backing)", video_arm)
-        self.assertIn("reserve_force_compressed_slot()", video_arm)
-        for caller in ("post_map_memory_dma", "exec_mm_map"):
-            body = fn_body(self.route, caller)
-            self.assertTrue(body, f"{caller} not found")
-            self.assertIn("DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP", body, caller)
-            self.assertIn("latch_force_compressed_map", body, caller)
+        rmapi_node = (ROOT / "src/nvidia/kernel/rmapi_node.rs").read_text()
+        unpin = re.search(
+            r"pub unsafe extern \"C\" fn nv_rs_rmapi_dmabuf_unpin\(.*?\n\}",
+            rmapi_node,
+            re.S,
+        )
+        self.assertIsNotNone(unpin)
+        self.assertIn("clear_force_compressed_map(p.gpu, backing)", unpin.group(0))
 
     def test_pte_kind_arch_splits_gb20x_and_gb20b(self):
         ga10x = GA10X.read_text()

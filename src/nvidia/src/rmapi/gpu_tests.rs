@@ -22849,33 +22849,38 @@ mod pr10_tests {
             (st, u64::from_le_bytes(req[0x30..0x38].try_into().unwrap()))
         };
 
-        // Unsupported Turing Z24S8 override (0x05) is refused on GB203 and must not latch.
-        let (st, _) = map_dma(
-            &mut node,
-            &mut os,
-            &mut eng,
-            h_virt_main,
-            h_phys,
-            crate::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x8_0000,
-            0x05,
-            0,
+        // Zero-length map (offset == mem.size, req_len == 0) with bit 30 installs no PTEs
+        // and must NOT latch the physical backing.
+        let mut zero_req = [0u8; 64];
+        zero_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+        zero_req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+        zero_req[0x08..0x0c].copy_from_slice(&h_virt_main.to_le_bytes());
+        zero_req[0x0c..0x10].copy_from_slice(&h_phys.to_le_bytes());
+        zero_req[0x10..0x18].copy_from_slice(&0x1_0000u64.to_le_bytes()); // offset == mem.size
+        zero_req[0x18..0x20].copy_from_slice(&0u64.to_le_bytes()); // req_len == 0 -> map_len == 0
+        zero_req[0x20..0x24].copy_from_slice(
+            &(crate::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x0208).to_le_bytes(),
         );
-        assert_eq!(st, status::INVALID_ARGUMENT.0);
-
-        // Failed map with bit 30 must not latch the physical backing either.
-        eng.fail_map_before_write = true;
-        let (st, _) = map_dma(
-            &mut node,
-            &mut os,
-            &mut eng,
-            h_virt_main,
-            h_phys,
-            crate::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x0208,
-            0,
-            0,
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut zero_req,
+                &mut []
+            ),
+            status::OK.0
         );
-        assert_eq!(st, status::NO_MEMORY.0);
-        eng.fail_map_before_write = false;
+        let h_phys_backing = node.classes.memory.find(cl, h_phys).unwrap().backing;
+        assert!(
+            !node
+                .classes
+                .memory
+                .is_force_compressed_map(gpu_id, h_phys_backing),
+            "zero-span DMA map must not latch force_compressed"
+        );
 
         // (a) Initial map without bit 30 -> uncompressed 0x06.
         let (st, va_main) = map_dma(
@@ -22890,6 +22895,47 @@ mod pr10_tests {
         );
         assert_eq!(st, status::OK.0);
         assert_eq!(eng.vram_maps.last().unwrap().4, 0x06);
+
+        // Unsupported Turing Z24S8 override (0x05) with bit 30 on a fresh compressible backing
+        // returns INVALID_ARGUMENT with zero PTE writes while preserving the source descriptor
+        // latch (`virtual_mem.c:1304-1329`), so a follow-up PAGE_KIND_VIRTUAL map upgrades to 0x08.
+        let h_phys_ovr = 0x6000_0106u32;
+        let (st, _, fmt, _) = vid_heap_alloc(
+            &mut node,
+            &mut os,
+            &mut eng,
+            h_phys_ovr,
+            0,
+            0x4000,
+            (2 << 23) | (2 << 12),
+            0x1_0000,
+        );
+        assert_eq!((st, fmt), (status::OK.0, 0x08));
+        let maps_before_ovr = eng.vram_maps.len();
+        let (st, _) = map_dma(
+            &mut node,
+            &mut os,
+            &mut eng,
+            0x6000_0010,
+            h_phys_ovr,
+            crate::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x8_0000,
+            0x05,
+            0,
+        );
+        assert_eq!(st, status::INVALID_ARGUMENT.0);
+        assert_eq!(eng.vram_maps.len(), maps_before_ovr);
+        let (st, _) = map_dma(
+            &mut node,
+            &mut os,
+            &mut eng,
+            0x6000_0010,
+            h_phys_ovr,
+            0x0000_0008,
+            0,
+            0,
+        );
+        assert_eq!(st, status::OK.0);
+        assert_eq!(eng.vram_maps.last().unwrap().4, 0x08);
 
         // (b) Remap at the same VA with ENABLE_FORCE_COMPRESSED_MAP_TRUE (0x4000_0208) -> 0x08.
         let (st, _) = map_dma(
