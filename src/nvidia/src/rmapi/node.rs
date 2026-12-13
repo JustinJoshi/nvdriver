@@ -1713,16 +1713,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // Verified against 580.196.07 `dmaAllocMap_IMPL` (`0x242177`, `0x242192`) and
         // `virtmemMapTo_IMPL` (`0x2ffd1c`):
         // - bit 15 (`0x0000_8000`): NVOS46_FLAGS_DMA_OFFSET_FIXED (bit 29 is REUSE_ALLOC)
-        // - bit 19 (`0x0008_0000`): NVOS46_FLAGS_PTE_KIND_OVERRIDE
-        // - bit 3  (`0x0000_0008`): use `hDma` virtual PTE kind (mutually exclusive with bit 19)
+        // - bit 19 (`0x0008_0000`) & bit 3 (`0x0000_0008`): validated in
+        //   `resolve_mapping_pte_attrs_for_arch` after range admission and force-compressed latch
+        //   (`virtual_mem.c:1304-1329`).
         const FLAG_DMA_OFFSET_FIXED: u32 = 0x0000_8000;
-        const FLAG_PTE_KIND_OVERRIDE: u32 = 0x0008_0000;
-        const FLAG_USE_VIRTUAL_PTE_KIND: u32 = 0x0000_0008;
-        if (flags & (FLAG_PTE_KIND_OVERRIDE | FLAG_USE_VIRTUAL_PTE_KIND))
-            == (FLAG_PTE_KIND_OVERRIDE | FLAG_USE_VIRTUAL_PTE_KIND)
-        {
-            return status::INVALID_ARGUMENT;
-        }
         let dev_handle = word(top, 4);
         let explicit_dma_gpu = self
             .classes
@@ -1764,7 +1758,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Ok(Some((_, dir))) if dir.sysmem => return status::NOT_SUPPORTED,
             Ok(Some((dir_gpu, dir))) => (dir_gpu, dir.address),
             Ok(None) => (0, 0),
-            Err(st) => return st,
+            Err(st) => {
+                if !engine.has_engine()
+                    && st == status::OBJECT_NOT_FOUND
+                    && self.classes.space(client, va_space_handle).is_some()
+                    && (flags & 0x0008_0008) == 0x0008_0008
+                {
+                    return status::INVALID_ARGUMENT;
+                }
+                return st;
+            }
         };
         let space_id = self
             .classes
@@ -1797,6 +1800,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(avail) = size.checked_sub(eff_offset) else {
             return status::INVALID_LIMIT;
         };
+        // `virtual_mem.c:1244`: reject requests whose physical range exceeds the backing before
+        // VA admission or force-compressed latching (zero `req_len` maps the remaining backing).
+        if req_len > avail {
+            return status::INVALID_BASE;
+        }
         let fixed_va = if let Some(range) = virt_range {
             let candidate = if (flags & FLAG_DMA_OFFSET_FIXED) != 0
                 || (in_va >= range.base && in_va <= range.last)
@@ -1832,16 +1840,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             let range_avail = range.last.saturating_sub(va_adj).saturating_add(1);
             if req_len != 0 {
-                let requested = req_len.min(avail);
-                if requested > range_avail {
+                if req_len > range_avail {
                     return status::INVALID_ARGUMENT;
                 }
-                requested
+                req_len
             } else {
                 avail.min(range_avail)
             }
         } else if req_len != 0 {
-            req_len.min(avail)
+            req_len
         } else {
             avail
         };
@@ -2627,10 +2634,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 {
                     status::NO_MEMORY
                 } else {
-                    // `virtual_mem.c:1304-1309`: after backing and range admission (nonzero span),
+                    // `virtual_mem.c:1304-1329`: after backing and range admission (nonzero span),
                     // bit 30 latches `MEMDESC_FLAGS_MAP_FORCE_COMPRESSED_MAP` on compressible VRAM
-                    // before `PAGE_KIND_OVERRIDE` validation so a rejected override writes no PTEs
-                    // while preserving the source descriptor latch.
+                    // before kind-selector / `PAGE_KIND_OVERRIDE` validation so a rejected request
+                    // writes no PTEs while preserving the source descriptor latch.
                     if plan.map_len_aligned != 0
                         && plan.kind_arch.is_turing_plus()
                         && (plan.flags & memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP) != 0

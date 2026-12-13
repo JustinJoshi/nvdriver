@@ -3836,9 +3836,7 @@ fn prepare_ga10x_dma_map(
         return Err((ST_INVALID_ARGUMENT, None));
     }
     let va = raw_va & !0xfff;
-    if (flags & 0x0008_0008) == 0x0008_0008 {
-        return Err((ST_INVALID_ARGUMENT, None));
-    }
+    let conflicting_kind_flags = (flags & 0x0008_0008) == 0x0008_0008;
     let (explicit_vas, virt_range, dma_pte_kind, dma_sparse) =
         match node.classes.memory.find(client, h_dma).map(|m| m.backing) {
             Some(nv_rs_core::rmapi::memory::Backing::Virtual {
@@ -3880,10 +3878,17 @@ fn prepare_ga10x_dma_map(
         }
     };
     let Some((root, space_id)) = objs::vas_root_and_space_id(g, client, space) else {
-        return Ok(None);
+        return if conflicting_kind_flags {
+            Err((ST_INVALID_ARGUMENT, None))
+        } else {
+            Ok(None)
+        };
     };
     let binding = (root, space_id, dev_default_handle);
     let avail = mem.size - mem_offset;
+    if req_len > avail {
+        return Err((nv_rs_core::rmapi::status::INVALID_BASE.0, Some(binding)));
+    }
     let raw_len = if let Some(range) = virt_range {
         let Some(va_adj) = va.checked_add(page_off) else {
             return Err((ST_INVALID_ARGUMENT, Some(binding)));
@@ -3893,12 +3898,12 @@ fn prepare_ga10x_dma_map(
         }
         let range_avail = range.last.saturating_sub(va_adj).saturating_add(1);
         if req_len != 0 {
-            req_len.min(avail).min(range_avail)
+            req_len.min(range_avail)
         } else {
             avail.min(range_avail)
         }
     } else if req_len != 0 {
-        req_len.min(avail)
+        req_len
     } else {
         avail
     };
@@ -3917,7 +3922,11 @@ fn prepare_ga10x_dma_map(
         map_len = map_len.min(committed);
     }
     if map_len < 0x1000 {
-        return Ok(None);
+        return if conflicting_kind_flags {
+            Err((ST_INVALID_ARGUMENT, Some(binding)))
+        } else {
+            Ok(None)
+        };
     }
     let pages = if matches!(mem.backing, Backing::Video { .. })
         && !nv_rs_core::rmapi::memory::backing_is_empty(mem.backing)
@@ -3977,9 +3986,10 @@ fn map_dma_ga10x(
     let mut written_pages = 0u64;
     let res: Result<(), u32> = match mem.backing {
         nv_rs_core::rmapi::memory::Backing::Video { pte_kind, .. } => {
-            // `virtual_mem.c:1304-1309` / `mem_mapper.c:108`: after backing and range admission,
+            // `virtual_mem.c:1304-1329` / `mem_mapper.c:108`: after backing and range admission,
             // bit 30 latches `MEMDESC_FLAGS_MAP_FORCE_COMPRESSED_MAP` on compressible VRAM before
-            // `PAGE_KIND_OVERRIDE` validation (no-op for empty or uncompressed backings).
+            // kind-selector / `PAGE_KIND_OVERRIDE` validation (no-op for empty or uncompressed
+            // backings).
             if (flags & nv_rs_core::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP) != 0
                 && let Err(st) = node
                     .classes
@@ -4175,7 +4185,12 @@ fn map_dma_ga10x(
             }
             r
         }
-        _ => return Ok(false),
+        _ => {
+            if (flags & 0x0008_0008) == 0x0008_0008 {
+                return Err((ST_INVALID_ARGUMENT, 0, true));
+            }
+            return Ok(false);
+        }
     };
     if let Err(st) = res.and_then(|()| sync_dma_vas(g, root)) {
         let rollback_confirmed = written_pages == 0 || {

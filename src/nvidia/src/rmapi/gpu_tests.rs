@@ -22882,6 +22882,40 @@ mod pr10_tests {
             "zero-span DMA map must not latch force_compressed"
         );
 
+        // Oversized physical range (68 KiB on 64 KiB backing) with bit 30 must fail with
+        // INVALID_BASE (`virtual_mem.c:1244`) BEFORE latching force_compressed.
+        let maps_before_oversized = eng.vram_maps.len();
+        let mut oversized_req = [0u8; 64];
+        oversized_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+        oversized_req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+        oversized_req[0x08..0x0c].copy_from_slice(&h_virt_main.to_le_bytes());
+        oversized_req[0x0c..0x10].copy_from_slice(&h_phys.to_le_bytes());
+        oversized_req[0x10..0x18].copy_from_slice(&0u64.to_le_bytes());
+        oversized_req[0x18..0x20].copy_from_slice(&0x1_1000u64.to_le_bytes());
+        oversized_req[0x20..0x24].copy_from_slice(
+            &(crate::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x0208).to_le_bytes(),
+        );
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut oversized_req,
+                &mut []
+            ),
+            status::INVALID_BASE.0
+        );
+        assert_eq!(eng.vram_maps.len(), maps_before_oversized);
+        assert!(
+            !node
+                .classes
+                .memory
+                .is_force_compressed_map(gpu_id, h_phys_backing),
+            "oversized physical range must reject before latching force_compressed"
+        );
+
         // (a) Initial map without bit 30 -> uncompressed 0x06.
         let (st, va_main) = map_dma(
             &mut node,
@@ -22935,6 +22969,69 @@ mod pr10_tests {
             0,
         );
         assert_eq!(st, status::OK.0);
+        assert_eq!(eng.vram_maps.last().unwrap().4, 0x08);
+
+        // Conflicting kind selectors (PAGE_KIND_OVERRIDE | PAGE_KIND_VIRTUAL = 0x0008_0008) with
+        // bit 30 on a fresh compressible backing also fail with INVALID_ARGUMENT and zero PTE
+        // writes while keeping the source descriptor latch (`virtual_mem.c:1304-1317`), and a
+        // zero-length request convention (offset=0, req_len=0) still maps the full backing.
+        let h_virt_conflict = 0x6000_0015u32;
+        let (st, _, fmt, _) = vid_heap_alloc(
+            &mut node,
+            &mut os,
+            &mut eng,
+            h_virt_conflict,
+            0,
+            crate::rmapi::memory::FLAG_VIRTUAL | 0x4000,
+            0,
+            0x1_0000,
+        );
+        assert_eq!((st, fmt), (status::OK.0, 0x06));
+        let h_phys_conflict = 0x6000_0107u32;
+        let (st, _, fmt, _) = vid_heap_alloc(
+            &mut node,
+            &mut os,
+            &mut eng,
+            h_phys_conflict,
+            0,
+            0x4000,
+            (2 << 23) | (2 << 12),
+            0x1_0000,
+        );
+        assert_eq!((st, fmt), (status::OK.0, 0x08));
+        let maps_before_conflict = eng.vram_maps.len();
+        let (st, _) = map_dma(
+            &mut node,
+            &mut os,
+            &mut eng,
+            h_virt_conflict,
+            h_phys_conflict,
+            crate::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x0008_0008,
+            0x06,
+            0,
+        );
+        assert_eq!(st, status::INVALID_ARGUMENT.0);
+        assert_eq!(eng.vram_maps.len(), maps_before_conflict);
+        let mut whole_req = [0u8; 64];
+        whole_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+        whole_req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+        whole_req[0x08..0x0c].copy_from_slice(&h_virt_conflict.to_le_bytes());
+        whole_req[0x0c..0x10].copy_from_slice(&h_phys_conflict.to_le_bytes());
+        whole_req[0x10..0x18].copy_from_slice(&0u64.to_le_bytes());
+        whole_req[0x18..0x20].copy_from_slice(&0u64.to_le_bytes()); // req_len == 0 -> map full 64 KiB
+        whole_req[0x20..0x24].copy_from_slice(&0x0000_0008u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut whole_req,
+                &mut []
+            ),
+            status::OK.0
+        );
         assert_eq!(eng.vram_maps.last().unwrap().4, 0x08);
 
         // (b) Remap at the same VA with ENABLE_FORCE_COMPRESSED_MAP_TRUE (0x4000_0208) -> 0x08.
