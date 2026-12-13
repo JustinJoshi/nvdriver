@@ -2083,11 +2083,12 @@ int main(int argc, char **argv) {
         if (wait_r != VK_SUCCESS) {
             fprintf(stderr, "FAIL fn_vkWaitForFences(gfx) -> %d%s\n", wait_r,
                     wait_r == VK_TIMEOUT ? " (timeout)" : "");
+            if (wait_r == VK_ERROR_DEVICE_LOST) gfx_completed = true;
             gfx_rc = 1;
             goto gfx_cleanup;
         }
-        GFX_CHECK(fn_vkQueueWaitIdle(queue));
         gfx_completed = true;
+        GFX_CHECK(fn_vkQueueWaitIdle(queue));
 
         const uint8_t want_bg[4] = {16, 32, 48, 255};
         const uint8_t want_green[4] = {0, 255, 0, 255};
@@ -2146,10 +2147,11 @@ gfx_cleanup:
 #undef GFX_CHECK
 #undef GFX_LOAD
         if (gfx_submitted && !gfx_completed) {
-            VkResult drain_r = fn_vkQueueWaitIdle(queue);
-            if (drain_r != VK_SUCCESS && drain_r != VK_ERROR_DEVICE_LOST) {
-                fprintf(stderr, "WARN: gfx queue did not drain (rc=%d); skipping destroy of in-flight handles\n",
-                        drain_r);
+            VkResult poll_r = fn_vkWaitForFences(dev, 1, &fence, 1, 0);
+            if (poll_r != VK_SUCCESS && poll_r != VK_ERROR_DEVICE_LOST) {
+                fprintf(stderr,
+                        "WARN: gfx fence still pending (rc=%d); skipping destroy of in-flight handles\n",
+                        poll_r);
                 gfx_can_destroy = false;
             }
         }
