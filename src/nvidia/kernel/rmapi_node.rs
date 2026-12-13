@@ -38,6 +38,27 @@ const EBUSY: i32 = -16;
 /// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
 const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
 
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" {
+    fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn nv_rs_pci_bar0_info(
+        pci: *mut core::ffi::c_void,
+        mapped: *mut u64,
+        physical: *mut u64,
+        bytes: *mut u64,
+    ) -> i32;
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const fn legacy_fallback_product_name(boot0: u32) -> &'static [u8] {
+    match (boot0 >> 20) & 0x1ff {
+        0x110..=0x11f => b"NVIDIA Maxwell GM10x",
+        0x120..=0x12f => b"NVIDIA Maxwell GM20x",
+        0x130 => b"Tesla P100",
+        _ => b"NVIDIA Pascal GP10x",
+    }
+}
+
 /// Leaf mutex guard for kernel-side reads and writes of `GLOBAL_VERSION_STORE`.
 pub(crate) struct VersionLockGuard;
 
@@ -2381,34 +2402,29 @@ pub(crate) unsafe fn activate_runtime(
             }
             f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
             populate_live_inforom(pci, &mut f.props);
-            unsafe extern "C" {
-                fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-                fn nv_rs_pci_bar0_info(
-                    pci: *mut core::ffi::c_void,
-                    mapped: *mut u64,
-                    physical: *mut u64,
-                    bytes: *mut u64,
-                ) -> i32;
-            }
             let mut bar0_mapped = 0u64;
             let mut bar0_phys = 0u64;
             let mut bar0_bytes = 0u64;
-            let _ = nv_rs_pci_bar0_info(pci, &mut bar0_mapped, &mut bar0_phys, &mut bar0_bytes);
-            let (fault_ring_cpu, fault_ring_size) = (*ptr::addr_of!(LIVE_ENGINES))
-                .by_gpu(gpu_id)
-                .map_or((0usize, 0u32), |e| {
-                    (e.fault_ring_cpu as usize, e.fault_ring_entries * 32)
-                });
-            crate::uvm_interface_ffi::register_live_gv100(
-                gpu_id,
-                uuid,
-                f.pci_device_id,
-                clamped_vram,
-                nv_rs_pci_pdev(pci) as usize,
-                bar0_mapped as usize,
-                fault_ring_cpu,
-                fault_ring_size,
-            );
+            let bar0_ok = nv_rs_pci_bar0_info(pci, &mut bar0_mapped, &mut bar0_phys, &mut bar0_bytes)
+                == 0
+                && bar0_mapped != 0;
+            if bar0_ok {
+                let (fault_ring_cpu, fault_ring_size) = (*ptr::addr_of!(LIVE_ENGINES))
+                    .by_gpu(gpu_id)
+                    .map_or((0usize, 0u32), |e| {
+                        (e.fault_ring_cpu as usize, e.fault_ring_entries * 32)
+                    });
+                crate::uvm_interface_ffi::register_live_gv100(
+                    gpu_id,
+                    uuid,
+                    f.pci_device_id,
+                    clamped_vram,
+                    nv_rs_pci_pdev(pci) as usize,
+                    bar0_mapped as usize,
+                    fault_ring_cpu,
+                    fault_ring_size,
+                );
+            }
             crate::modeset_ffi::register_live_gpu(gpu_id);
         }
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
@@ -2623,8 +2639,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
         )?;
         let (_legacy_cursor, _legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
-        let mut legacy_uuid = [0u8; 16];
-        let mut legacy_pci_dev_id = 0u32;
+        let mut legacy_uvm: Option<([u8; 16], &[u8], u32, bool, Option<(u32, u32, u32, u32)>)> =
+            None;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
                 facts.gp104_topology = read_p4_ce_topology(pci);
@@ -2769,22 +2785,77 @@ pub(crate) unsafe fn activate_legacy_runtime(
             }
             refresh_live_fb_geometry(facts, &rd);
             populate_live_inforom(pci, &mut facts.props);
-            legacy_uuid = facts.uuid;
-            legacy_pci_dev_id = facts.pci_device_id;
+            let boot0 = if facts.boot0 != 0 {
+                facts.boot0
+            } else {
+                ((u32::from(profile.arch) & 0x1f) << 24)
+                    | ((u32::from(profile.impl_id) & 0x0f) << 20)
+            };
+            let vendor = (facts.pci_device_id & 0xffff) as u16;
+            let device = (facts.pci_device_id >> 16) as u16;
+            let subvendor = (facts.pci_subsystem_id & 0xffff) as u16;
+            let subdevice = (facts.pci_subsystem_id >> 16) as u16;
+            let name_bytes: &[u8] = if device != 0 && (vendor == 0x10de || vendor == 0) {
+                nv_rs_core::hardware::product(device, subvendor, subdevice)
+                    .map(|p| p.name.as_bytes())
+                    .unwrap_or_else(|| legacy_fallback_product_name(boot0))
+            } else {
+                legacy_fallback_product_name(boot0)
+            };
+            let topology = facts.gr_fs.and_then(|fs| {
+                let gpc_count = fs.gpc_mask.count_ones();
+                if gpc_count == 0 {
+                    return None;
+                }
+                let max_gpc_count = 32 - fs.gpc_mask.leading_zeros();
+                let mut tpc_count = 0u32;
+                let mut max_tpc = 0u32;
+                let lim = (gpc_count as usize).min(fs.tpc_masks.len());
+                for &mask in fs.tpc_masks.iter().take(lim) {
+                    let c = mask.count_ones();
+                    tpc_count += c;
+                    if c > max_tpc {
+                        max_tpc = c;
+                    }
+                }
+                if tpc_count == 0 {
+                    return None;
+                }
+                Some((gpc_count, max_gpc_count, tpc_count, max_tpc))
+            });
+            legacy_uvm = Some((facts.uuid, name_bytes, boot0, facts.ecc_enabled, topology));
         }
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }
-        crate::uvm_interface_ffi::register_live_gv100(
-            gpu_id,
-            legacy_uuid,
-            legacy_pci_dev_id,
-            total_vram,
-            0,
-            0,
-            0,
-            0,
-        );
+        if let Some((uuid, name_bytes, boot0, ecc_enabled, topology)) = legacy_uvm {
+            let mut bar0_mapped = 0u64;
+            let mut bar0_phys = 0u64;
+            let mut bar0_bytes = 0u64;
+            let bar0_ok = nv_rs_pci_bar0_info(pci, &mut bar0_mapped, &mut bar0_phys, &mut bar0_bytes)
+                == 0
+                && bar0_mapped != 0;
+            if bar0_ok {
+                let (fault_ring_cpu, fault_ring_size) = (*ptr::addr_of!(LIVE_ENGINES))
+                    .by_gpu(gpu_id)
+                    .map_or((0usize, 0u32), |e| {
+                        (e.fault_ring_cpu as usize, e.fault_ring_entries * 32)
+                    });
+                crate::uvm_interface_ffi::register_live_gpu(
+                    gpu_id,
+                    uuid,
+                    name_bytes,
+                    boot0,
+                    total_vram,
+                    ecc_enabled,
+                    topology,
+                    nv_rs_pci_pdev(pci) as usize,
+                    bar0_mapped as usize,
+                    fault_ring_cpu,
+                    fault_ring_size,
+                );
+            }
+        }
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
@@ -2862,7 +2933,16 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
         }
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id != u32::MAX {
+            // Invalidate the UVM registry entry while holding nv_rs_rm_api_lock BEFORE releasing
+            // it and freeing the fault ring / BAR0, then synchronously drain the UVM bridge's
+            // BAR0 poller once no RM locks are held.
+            let mut deactivated_uuids = [[0u8; 16]; 4];
+            let deactivated_count =
+                crate::uvm_interface_ffi::deactivate_live_gpu(gpu_id, &mut deactivated_uuids);
             nv_rs_rm_api_unlock();
+            crate::uvm_interface_ffi::notify_bridge_gpu_deactivated(
+                &deactivated_uuids[..deactivated_count],
+            );
             unsafe extern "C" {
                 fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
             }

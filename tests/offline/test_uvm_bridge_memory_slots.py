@@ -211,6 +211,11 @@ static void nv_rs_uvm_iface_release_session_completions(void)
     ++release_calls;
 }
 
+static void nv_rs_uvm_iface_set_gpu_deactivate_cb(void (*cb)(const u8 *uuid))
+{
+    assert(cb == NULL);
+}
+
 static u32 nv_rs_uvm_iface_filter_live_channels(const u64 *handles, size_t count, u8 *live_out)
 {
     ++filter_calls;
@@ -407,6 +412,217 @@ int main(void)
 
         bridge_chan_free_pages(live_pages);
     }
+}
+"""
+        self.run_bridge_fixture(items, fixture, main)
+
+    def test_register_gpu_ecc_and_fault_info_reject_null_kernel_pointers(self):
+        items = (
+            r"#define MAX_BRIDGE_GPUS[^\n]+",
+            r"#define NV_RS_BRIDGE_MAX_DEVS[^\n]+",
+            r"struct nv_rs_bridge_gpu \{.*?static struct nv_rs_bridge_gpu g_bridge_gpus\[MAX_BRIDGE_GPUS\];",
+            r"static int bridge_gpu_find_locked\(.*?\n\}",
+            r"static void bridge_gpu_set_bar0\(.*?\n\}",
+            r"static void bridge_pbdma_sync_after_clear\(.*?\n\}",
+            r"static void bridge_gpu_deactivate_cb\(.*?\n\}",
+            r"static inline u64 h2u\([^\n]+",
+            r"NV_STATUS nvUvmInterfaceRegisterGpu\(.*?\n\}",
+            r"NV_STATUS nvUvmInterfaceGetEccInfo\(.*?\n\}",
+            r"NV_STATUS nvUvmInterfaceInitFaultInfo\(.*?\n\}",
+        )
+        fixture = r"""
+#include <assert.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint64_t u64, NvU64;
+typedef uint32_t u32, NV_STATUS, NvU32;
+typedef uint8_t u8, NvU8, NvBool;
+typedef void *uvmGpuDeviceHandle;
+typedef struct { NvU64 ts; NvU32 info32; NvU32 info16_status; } NvNotification;
+typedef struct { NvU8 uuid[16]; } NvProcessorUuid;
+struct device { int dummy; };
+struct pci_dev { struct device dev; };
+typedef struct {
+    struct pci_dev *pci_dev;
+    NvU64 dma_addressable_start;
+    NvU64 dma_addressable_limit;
+} UvmGpuPlatformInfo;
+typedef struct {
+    NvU32 eccMask;
+    NvU32 eccOffset;
+    void *eccReadLocation;
+    NvBool *eccErrorNotifier;
+    NvBool bEccEnabled;
+} UvmGpuEccInfo;
+typedef struct {
+    struct {
+        volatile NvU32 *pFaultBufferGet;
+        volatile NvU32 *pFaultBufferPut;
+        volatile NvU32 *pFaultBufferInfo;
+        volatile NvU32 *pPmcIntr;
+        volatile NvU32 *pPmcIntrEnSet;
+        volatile NvU32 *pPmcIntrEnClear;
+        volatile NvU32 *pPrefetchCtrl;
+        NvU32 replayableFaultMask;
+        void *bufferAddress;
+        NvU32 bufferSize;
+    } replayable;
+    struct {
+        volatile NvU32 *pFaultBufferPut;
+        NvU32 bufferSize;
+    } nonReplayable;
+    NvU32 faultBufferHandle;
+    struct Device *pDevice;
+} UvmGpuFaultInfo;
+
+#define NV_OK                   0x00000000U
+#define NV_ERR_INVALID_ARGUMENT 0x0000001fU
+#define NV_ERR_INVALID_STATE    0x00000040U
+#define NV_ERR_NOT_SUPPORTED    0x00000056U
+#define U32_MAX                 UINT32_MAX
+#define DMA_BIT_MASK(n)         (((n) == 64) ? ~0ULL : ((1ULL << (n)) - 1ULL))
+#define EXPORT_SYMBOL(x)
+#define DEFINE_MUTEX(x)         int x __attribute__((unused))
+#define mutex_lock(x)           ((void)(x))
+#define mutex_unlock(x)         ((void)(x))
+#define atomic_set(p, v)        (*(p) = (v))
+#define atomic_xchg(p, v)       ({ int _old = *(p); *(p) = (v); _old; })
+#define schedule_delayed_work(w, d) do { (void)(w); (void)(d); sched_work_calls++; } while (0)
+#define cancel_delayed_work_sync(w) do { (void)(w); cancel_work_calls++; } while (0)
+#define flush_delayed_work(w)       do { (void)(w); flush_work_calls++; } while (0)
+#define pr_warn_once(...)       do { warn_calls++; } while (0)
+#define UVM_TRACE(...)          ((void)0)
+
+static int g_bridge_lock, g_pbdma_poll_active, g_pbdma_work;
+static unsigned warn_calls, unreg_calls, dma_mask_calls, destroy_fault_calls;
+static unsigned sched_work_calls, cancel_work_calls, flush_work_calls;
+static struct pci_dev *mock_pci_dev;
+static NvU64 mock_dma_limit;
+static UvmGpuEccInfo mock_ecc;
+static u64 mock_bar0, mock_ring_cpu;
+static int g_bridge_devs[1];
+
+static int bridge_handle_map_get(const int *arr, size_t len, u64 handle)
+{
+    (void)arr;
+    (void)len;
+    (void)handle;
+    return 0;
+}
+static int dma_set_mask(struct device *dev, u64 mask)
+{
+    assert(dev != NULL && mask > DMA_BIT_MASK(32));
+    dma_mask_calls++;
+    return 0;
+}
+static u32 nv_rs_uvm_iface_register_gpu(const u8 *uuid, void *out_info)
+{
+    UvmGpuPlatformInfo *info = out_info;
+    (void)uuid;
+    info->pci_dev = mock_pci_dev;
+    info->dma_addressable_start = 0;
+    info->dma_addressable_limit = mock_dma_limit;
+    return NV_OK;
+}
+static void nv_rs_uvm_iface_unregister_gpu(const u8 *uuid)
+{
+    (void)uuid;
+    unreg_calls++;
+}
+static u32 nv_rs_uvm_iface_get_ecc_info(u64 dev, void *out_info)
+{
+    (void)dev;
+    *(UvmGpuEccInfo *)out_info = mock_ecc;
+    return NV_OK;
+}
+static u32 nv_rs_uvm_iface_init_fault_info(u64 dev, u32 *rep, u32 *non_rep,
+                                           u64 *bar0, u64 *ring, u32 *handle)
+{
+    (void)dev;
+    *rep = 65536;
+    *non_rep = 16384;
+    *bar0 = mock_bar0;
+    *ring = mock_ring_cpu;
+    *handle = 0x46000001U;
+    return NV_OK;
+}
+static u32 nv_rs_uvm_iface_destroy_fault_info(u64 dev)
+{
+    (void)dev;
+    destroy_fault_calls++;
+    return NV_OK;
+}
+"""
+        main = r"""
+int main(void)
+{
+    NvProcessorUuid uuid = { { 0x34 } };
+    UvmGpuPlatformInfo plat;
+    struct pci_dev fake_pdev = { { 1 } };
+    static u8 fake_bar0[0x101000];
+    static u8 fake_ring[4096];
+    NvBool ecc_flag = 0;
+
+    /* 1. NULL pci_dev must be rejected, rolled back, and never added to g_bridge_gpus. */
+    mock_pci_dev = NULL;
+    mock_dma_limit = DMA_BIT_MASK(47);
+    assert(nvUvmInterfaceRegisterGpu(&uuid, &plat) == NV_ERR_INVALID_STATE);
+    assert(unreg_calls == 1 && warn_calls == 1 && dma_mask_calls == 0);
+    assert(plat.pci_dev == NULL && plat.dma_addressable_limit == 0);
+    assert(!g_bridge_gpus[0].registered);
+
+    /* Non-NULL pci_dev succeeds and records the registration. */
+    mock_pci_dev = &fake_pdev;
+    assert(nvUvmInterfaceRegisterGpu(&uuid, &plat) == NV_OK);
+    assert(plat.pci_dev == &fake_pdev && dma_mask_calls == 1);
+    assert(g_bridge_gpus[0].registered && g_bridge_gpus[0].refcount == 1);
+
+    /* 2. GetEccInfo clears bEccEnabled when either MMIO or notifier pointer is NULL. */
+    UvmGpuEccInfo ecc;
+    assert(nvUvmInterfaceGetEccInfo((void *)1, NULL) == NV_ERR_INVALID_ARGUMENT);
+    mock_ecc = (UvmGpuEccInfo){ .bEccEnabled = 1, .eccReadLocation = NULL, .eccErrorNotifier = NULL };
+    assert(nvUvmInterfaceGetEccInfo((void *)1, &ecc) == NV_OK);
+    assert(ecc.bEccEnabled == 0);
+
+    mock_ecc = (UvmGpuEccInfo){ .bEccEnabled = 1, .eccReadLocation = fake_bar0, .eccErrorNotifier = &ecc_flag };
+    assert(nvUvmInterfaceGetEccInfo((void *)1, &ecc) == NV_OK);
+    assert(ecc.bEccEnabled == 1);
+
+    /* 3. InitFaultInfo rejects missing BAR0 or fault ring and cleans up the RM slot. */
+    UvmGpuFaultInfo fi;
+    mock_bar0 = (u64)(uintptr_t)fake_bar0;
+    mock_ring_cpu = 0;
+    assert(nvUvmInterfaceInitFaultInfo((void *)1, &fi) == NV_ERR_NOT_SUPPORTED);
+    assert(destroy_fault_calls == 1 && fi.replayable.pFaultBufferGet == NULL);
+
+    mock_bar0 = 0;
+    mock_ring_cpu = (u64)(uintptr_t)fake_ring;
+    assert(nvUvmInterfaceInitFaultInfo((void *)1, &fi) == NV_ERR_NOT_SUPPORTED);
+    assert(destroy_fault_calls == 2 && fi.replayable.bufferAddress == NULL);
+
+    mock_bar0 = (u64)(uintptr_t)fake_bar0;
+    mock_ring_cpu = (u64)(uintptr_t)fake_ring;
+    assert(nvUvmInterfaceInitFaultInfo((void *)1, &fi) == NV_OK);
+    assert(fi.replayable.pFaultBufferGet == (volatile NvU32 *)(fake_bar0 + 0x100e40));
+    assert(fi.replayable.bufferAddress == fake_ring);
+    assert(g_bridge_gpus[0].bar0_vaddr == mock_bar0 && sched_work_calls == 1);
+
+    /* 4. Runtime deactivation clears cached BAR0, stops polling, and blocks stale re-arm. */
+    bridge_gpu_deactivate_cb(uuid.uuid);
+    assert(g_bridge_gpus[0].bar0_vaddr == 0 && g_bridge_gpus[0].deactivated);
+    assert(cancel_work_calls == 1 && flush_work_calls == 0 && g_pbdma_poll_active == 0);
+    bridge_gpu_set_bar0(0, mock_bar0);
+    assert(g_bridge_gpus[0].bar0_vaddr == 0 && sched_work_calls == 1);
+
+    /* Re-registering after re-probe clears deactivated and allows BAR0 polling again. */
+    assert(nvUvmInterfaceRegisterGpu(&uuid, &plat) == NV_OK);
+    assert(!g_bridge_gpus[0].deactivated);
+    bridge_gpu_set_bar0(0, mock_bar0);
+    assert(g_bridge_gpus[0].bar0_vaddr == mock_bar0 && sched_work_calls == 2);
+    return 0;
 }
 """
         self.run_bridge_fixture(items, fixture, main)

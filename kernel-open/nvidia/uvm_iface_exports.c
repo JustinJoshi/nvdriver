@@ -8,6 +8,7 @@
  * nvidia-uvm.ko. */
 #include <linux/gfp.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/types.h>
 
 extern u32 nv_rs_uvm_iface_register_uvm_callbacks(size_t ops_cookie);
@@ -100,6 +101,21 @@ extern u32 nv_rs_uvm_iface_access_bits_buf_push_hw_word(u64 device, u64 handle,
 							u32 word_idx, u64 bits);
 extern u32 nv_rs_uvm_iface_register_uvm_events(size_t cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_events(void);
+extern void nv_rs_uvm_iface_set_gpu_deactivate_cb(void (*cb)(const u8 *uuid));
+
+static DEFINE_MUTEX(nv_rs_uvm_deactivate_cb_lock);
+
+void nv_rs_uvm_deactivate_cb_lock_acquire(void);
+void nv_rs_uvm_deactivate_cb_lock_acquire(void)
+{
+	mutex_lock(&nv_rs_uvm_deactivate_cb_lock);
+}
+
+void nv_rs_uvm_deactivate_cb_lock_release(void);
+void nv_rs_uvm_deactivate_cb_lock_release(void)
+{
+	mutex_unlock(&nv_rs_uvm_deactivate_cb_lock);
+}
 
 void nv_rs_uvm_free_pages_exact(size_t ptr, size_t size);
 void nv_rs_uvm_free_pages_exact(size_t ptr, size_t size)
@@ -193,3 +209,4 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_dump);
 EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_push_hw_word);
 EXPORT_SYMBOL(nv_rs_uvm_iface_register_uvm_events);
 EXPORT_SYMBOL(nv_rs_uvm_iface_deregister_uvm_events);
+EXPORT_SYMBOL(nv_rs_uvm_iface_set_gpu_deactivate_cb);

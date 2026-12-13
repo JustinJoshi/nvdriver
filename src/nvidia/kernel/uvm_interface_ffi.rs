@@ -17,7 +17,8 @@ use crate::kernel_vec::KernelVec;
 use core::ffi::c_void;
 use core::{mem::MaybeUninit, ptr, slice};
 #[cfg(not(nv_rs_edu_guest))]
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::multi_gpu::{PeerLink, INVALID_PEER_ID};
 #[cfg(not(nv_rs_edu_guest))]
@@ -41,11 +42,15 @@ use nv_rs_core::uvm::interface_dispatch::{
 unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
+    fn nv_rs_uvm_deactivate_cb_lock_acquire();
+    fn nv_rs_uvm_deactivate_cb_lock_release();
     fn nv_rs_uvm_fault_poll_stop();
     fn nv_rs_rmapi_gpu_dma_bits(gpu_id: u32) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
 }
+
+static GPU_DEACTIVATE_CB: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) const UVM_INST_SCRATCH_LEN: usize =
     nv_rs_core::uvm::interface_dispatch::MAX_UVM_CHANNELS;
@@ -672,6 +677,42 @@ mod test_locks {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rm_api_unlock() {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_uvm_deactivate_cb_lock_acquire() {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_uvm_deactivate_cb_lock_release() {}
+}
+
+/// Validates and installs a live GPU descriptor into `iface`, rejecting NULL `pci_dev_cookie`,
+/// unmapped `bar0_vaddr`, or an all-zero UUID.
+#[allow(clippy::too_many_arguments)]
+fn install_live_gpu_descriptor(
+    iface: &mut UvmInterfaceRegistry,
+    mut desc: UvmGpuDescriptor,
+    gpu_id: u32,
+    pci_dev_cookie: usize,
+    bar0_vaddr: usize,
+    fault_ring_cpu: usize,
+    fault_ring_size: u32,
+    dma_bits: u32,
+) {
+    if pci_dev_cookie == 0 || bar0_vaddr == 0 || desc.uuid == [0u8; 16] {
+        return;
+    }
+    desc.gpu_id = gpu_id;
+    desc.pci_dev_cookie = pci_dev_cookie;
+    desc.bar0_vaddr = bar0_vaddr;
+    desc.fault_ring_cpu = fault_ring_cpu;
+    desc.fault_ring_size = fault_ring_size;
+    if let Some(limit) = dma_addressable_limit_for_bits(dma_bits) {
+        desc.dma_addressable_limit = limit;
+    }
+    let pma_base = (desc.fb_size_bytes / 2) & !0x1f_ffff;
+    let uuid = desc.uuid;
+    let _ = iface.add_probed_gpu_ref(&desc);
+    iface.set_gpu_pma_base(&uuid, pma_base);
 }
 
 /// Registers a live GV100 Tesla V100 GPU UUID (16 GiB or 32 GiB) in the RM↔UVM interface table.
@@ -696,19 +737,143 @@ pub(crate) unsafe fn register_live_gv100(
     fault_ring_size: u32,
 ) {
     unsafe {
-        let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
-        desc.gpu_id = gpu_id;
-        desc.pci_dev_cookie = pci_dev_cookie;
-        desc.bar0_vaddr = bar0_vaddr;
-        desc.fault_ring_cpu = fault_ring_cpu;
-        desc.fault_ring_size = fault_ring_size;
-        if let Some(limit) = dma_addressable_limit_for_bits(nv_rs_rmapi_gpu_dma_bits(gpu_id)) {
-            desc.dma_addressable_limit = limit;
+        let dma_bits = nv_rs_rmapi_gpu_dma_bits(gpu_id);
+        let desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
+        install_live_gpu_descriptor(
+            iface_mut(),
+            desc,
+            gpu_id,
+            pci_dev_cookie,
+            bar0_vaddr,
+            fault_ring_cpu,
+            fault_ring_size,
+            dma_bits,
+        );
+    }
+}
+
+/// Registers any live PCI GPU (e.g. Maxwell/Pascal via `activate_legacy_runtime`) in the
+/// RM↔UVM interface table using its actual chip identity (`boot0`), ECC state, topology,
+/// `struct pci_dev *`, and mapped BAR0 address.
+///
+/// Refuses registration when `pci_dev_cookie == 0`, `bar0_vaddr == 0`, or `uuid == [0; 16]`
+/// so stock `nvidia-uvm.ko` can never dereference a NULL `pci_dev` or `time0_offset`.
+#[allow(clippy::too_many_arguments)]
+fn register_live_gpu_into(
+    iface: &mut UvmInterfaceRegistry,
+    gpu_id: u32,
+    uuid: [u8; 16],
+    name_bytes: &[u8],
+    boot0: u32,
+    fb_size_bytes: u64,
+    ecc_enabled: bool,
+    topology: Option<(u32, u32, u32, u32)>,
+    pci_dev_cookie: usize,
+    bar0_vaddr: usize,
+    fault_ring_cpu: usize,
+    fault_ring_size: u32,
+    dma_bits: u32,
+) {
+    let desc = UvmGpuDescriptor::for_live_chip(
+        uuid,
+        name_bytes,
+        boot0,
+        fb_size_bytes,
+        ecc_enabled,
+        topology,
+    );
+    install_live_gpu_descriptor(
+        iface,
+        desc,
+        gpu_id,
+        pci_dev_cookie,
+        bar0_vaddr,
+        fault_ring_cpu,
+        fault_ring_size,
+        dma_bits,
+    );
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn register_live_gpu(
+    gpu_id: u32,
+    uuid: [u8; 16],
+    name_bytes: &[u8],
+    boot0: u32,
+    fb_size_bytes: u64,
+    ecc_enabled: bool,
+    topology: Option<(u32, u32, u32, u32)>,
+    pci_dev_cookie: usize,
+    bar0_vaddr: usize,
+    fault_ring_cpu: usize,
+    fault_ring_size: u32,
+) {
+    unsafe {
+        let dma_bits = nv_rs_rmapi_gpu_dma_bits(gpu_id);
+        register_live_gpu_into(
+            iface_mut(),
+            gpu_id,
+            uuid,
+            name_bytes,
+            boot0,
+            fb_size_bytes,
+            ecc_enabled,
+            topology,
+            pci_dev_cookie,
+            bar0_vaddr,
+            fault_ring_cpu,
+            fault_ring_size,
+            dma_bits,
+        );
+    }
+}
+
+/// Invalidates the RM↔UVM registration for `gpu_id` on runtime deactivation / PCI removal,
+/// clearing live `pci_dev`/`bar0`/`fault_ring` pointers and returning deactivated UUIDs.
+///
+/// # Safety
+/// Must be called while `nv_rs_rm_api_lock` is already held.
+#[inline(never)]
+pub(crate) unsafe fn deactivate_live_gpu(gpu_id: u32, out_uuids: &mut [[u8; 16]]) -> usize {
+    unsafe { iface_mut().deactivate_probed_gpu_into(gpu_id, out_uuids) }
+}
+
+/// Registers (or clears with `0`) the bridge's synchronous GPU deactivation callback.
+///
+/// Serialized by `nv_rs_uvm_deactivate_cb_lock` so `rmmod nvidia_rs_uvm_bridge` waits for
+/// any in-flight deactivation notification before unloading.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_set_gpu_deactivate_cb(cb: usize) {
+    unsafe {
+        nv_rs_uvm_deactivate_cb_lock_acquire();
+        GPU_DEACTIVATE_CB.store(cb, Ordering::Release);
+        nv_rs_uvm_deactivate_cb_lock_release();
+    }
+}
+
+/// Notifies `nvidia_rs_uvm_bridge` that `uuids` were deactivated so it clears cached BAR0
+/// addresses and drains its PBDMA poller before BAR0/fault-ring teardown.
+///
+/// # Safety
+/// Caller must hold no RM API or bridge locks.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn notify_bridge_gpu_deactivated(uuids: &[[u8; 16]]) {
+    if uuids.is_empty() {
+        return;
+    }
+    unsafe {
+        nv_rs_uvm_deactivate_cb_lock_acquire();
+        let cb = GPU_DEACTIVATE_CB.load(Ordering::Acquire);
+        if cb != 0 {
+            let func: unsafe extern "C" fn(*const u8) = core::mem::transmute(cb);
+            for uuid in uuids {
+                func(uuid.as_ptr());
+            }
         }
-        let pma_base = (desc.fb_size_bytes / 2) & !0x1f_ffff;
-        let iface = iface_mut();
-        let _ = iface.add_probed_gpu(desc);
-        iface.set_gpu_pma_base(&uuid, pma_base);
+        nv_rs_uvm_deactivate_cb_lock_release();
     }
 }
 
@@ -937,7 +1102,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_ecc_info(
                     unsafe extern "C" {
                         fn nv_rs_disable_ecc() -> bool;
                     }
-                    if nv_rs_disable_ecc() {
+                    if nv_rs_disable_ecc()
+                        || info.ecc_read_location.is_null()
+                        || info.ecc_error_notifier.is_null()
+                    {
                         info.b_ecc_enabled = 0;
                     }
                     info
@@ -4452,5 +4620,134 @@ mod gsp_root_recovery_tests {
         );
         assert_eq!(writes, [None, Some(previous), None, Some(previous)]);
         assert_eq!(recovery.retry(|_| panic!("only invalidation remains"), || Ok(())), Ok(()));
+    }
+
+    #[test]
+    fn register_live_gpu_rejects_null_pci_dev_and_populates_pascal_identity() {
+        const GIB: u64 = 1 << 30;
+        let mut reg = new_iface_registry();
+        let uuid = [0xa4; 16];
+
+        // Issue #1484: NULL pci_dev_cookie or all-zero UUID must never enter the UVM registry.
+        register_live_gpu_into(
+            &mut reg,
+            0x0000_0300,
+            uuid,
+            b"NVIDIA GeForce GTX 1080",
+            0x1340_00a1,
+            8 * GIB,
+            false,
+            None,
+            0,
+            0xffff_c900_0000_0000,
+            0,
+            0,
+            40,
+        );
+        assert!(reg.register_gpu(&uuid).is_err());
+
+        register_live_gpu_into(
+            &mut reg,
+            0x0000_0300,
+            [0u8; 16],
+            b"NVIDIA GeForce GTX 1080",
+            0x1340_00a1,
+            8 * GIB,
+            false,
+            None,
+            0xffff_8880_0010_0000,
+            0xffff_c900_0000_0000,
+            0,
+            0,
+            40,
+        );
+        assert!(reg.register_gpu(&[0u8; 16]).is_err());
+
+        // NULL bar0_vaddr must also be rejected so stock UVM never gets NULL time0_offset.
+        register_live_gpu_into(
+            &mut reg,
+            0x0000_0300,
+            uuid,
+            b"NVIDIA GeForce GTX 1080",
+            0x1340_00a1,
+            8 * GIB,
+            false,
+            None,
+            0xffff_8880_0010_0000,
+            0,
+            0,
+            0,
+            40,
+        );
+        assert!(reg.register_gpu(&uuid).is_err());
+
+        // Valid GP104 registration preserves pci_dev_cookie, DMA width, Pascal classes, and ECC=false.
+        register_live_gpu_into(
+            &mut reg,
+            0x0000_0300,
+            uuid,
+            b"NVIDIA GeForce GTX 1080",
+            0x1340_00a1,
+            8 * GIB,
+            false,
+            None,
+            0xffff_8880_0010_0000,
+            0xffff_c900_0000_0000,
+            0,
+            0,
+            40,
+        );
+        let plat = reg.register_gpu(&uuid).unwrap();
+        assert_eq!(plat.pci_dev_cookie, 0xffff_8880_0010_0000);
+        assert_eq!(plat.dma_addressable_limit, (1u64 << 40) - 1);
+        let info = reg
+            .get_gpu_info(
+                &uuid,
+                UvmGpuClientInfo {
+                    h_client: 0,
+                    h_smc_part_ref: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(info.gpu_arch, 0x130);
+        assert_eq!(info.gpu_implementation, 4);
+        assert_eq!(
+            (info.host_class, info.ce_class, info.compute_class),
+            (0xc06f, 0xc1b5, 0xc1c0)
+        );
+        assert_eq!(info.access_cntr_buffer_count, 0);
+
+        reg.unregister_gpu(&uuid);
+        let mut deactivated = [[0u8; 16]; 4];
+        let count = reg.deactivate_probed_gpu_into(0x0000_0300, &mut deactivated);
+        assert_eq!(count, 1);
+        assert_eq!(deactivated[0], uuid);
+        assert!(reg.register_gpu(&uuid).is_err());
+    }
+
+    #[test]
+    fn gpu_deactivate_callback_notifies_bridge_until_cleared() {
+        use core::sync::atomic::AtomicUsize;
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_FIRST_BYTE: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn mock_cb(uuid: *const u8) {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            LAST_FIRST_BYTE.store(unsafe { *uuid } as usize, Ordering::Relaxed);
+        }
+
+        CALLS.store(0, Ordering::Relaxed);
+        LAST_FIRST_BYTE.store(0, Ordering::Relaxed);
+        let uuids = [[0x7au8; 16]];
+        unsafe {
+            nv_rs_uvm_iface_set_gpu_deactivate_cb(mock_cb as *const () as usize);
+            notify_bridge_gpu_deactivated(&uuids);
+            assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+            assert_eq!(LAST_FIRST_BYTE.load(Ordering::Relaxed), 0x7a);
+            nv_rs_uvm_iface_set_gpu_deactivate_cb(0);
+            notify_bridge_gpu_deactivated(&uuids);
+            assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        }
     }
 }

@@ -108,6 +108,7 @@ extern u32 nv_rs_uvm_iface_access_bits_buf_dump(u64 device, u64 handle, u32 mode
 						u64 *current_bits_out, u32 *count_out);
 extern u32 nv_rs_uvm_iface_register_uvm_events(size_t cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_events(void);
+extern void nv_rs_uvm_iface_set_gpu_deactivate_cb(void (*cb)(const u8 *uuid));
 
 static UvmPmaStatistics g_pma_stats;
 static bool debug_trace;
@@ -123,6 +124,7 @@ module_param(debug_trace, bool, 0644);
 
 struct nv_rs_bridge_gpu {
 	bool registered;
+	bool deactivated;
 	u32 refcount;
 	NvProcessorUuid uuid;
 	u64 bar0_vaddr;
@@ -250,13 +252,52 @@ static void bridge_gpu_set_bar0(int gpu_idx, u64 bar0_vaddr)
 	if (bar0_vaddr == 0 || gpu_idx < 0 || gpu_idx >= MAX_BRIDGE_GPUS)
 		return;
 	mutex_lock(&g_bridge_lock);
-	if (g_bridge_gpus[gpu_idx].registered) {
+	if (g_bridge_gpus[gpu_idx].registered && !g_bridge_gpus[gpu_idx].deactivated) {
 		g_bridge_gpus[gpu_idx].bar0_vaddr = bar0_vaddr;
 		start_poll = true;
 	}
 	mutex_unlock(&g_bridge_lock);
 	if (start_poll && !atomic_xchg(&g_pbdma_poll_active, 1))
 		schedule_delayed_work(&g_pbdma_work, 1);
+}
+
+static void bridge_pbdma_sync_after_clear(bool any_active)
+{
+	if (!any_active) {
+		atomic_set(&g_pbdma_poll_active, 0);
+		cancel_delayed_work_sync(&g_pbdma_work);
+	} else {
+		flush_delayed_work(&g_pbdma_work);
+	}
+}
+
+static void bridge_gpu_deactivate_cb(const u8 *uuid)
+{
+	NvProcessorUuid u;
+	int i, idx;
+	bool cleared = false;
+	bool any_active = false;
+
+	if (!uuid)
+		return;
+	memcpy(u.uuid, uuid, sizeof(u.uuid));
+	mutex_lock(&g_bridge_lock);
+	idx = bridge_gpu_find_locked(&u);
+	if (idx >= 0) {
+		g_bridge_gpus[idx].deactivated = true;
+		if (g_bridge_gpus[idx].bar0_vaddr != 0) {
+			g_bridge_gpus[idx].bar0_vaddr = 0;
+			cleared = true;
+		}
+	}
+	for (i = 0; i < MAX_BRIDGE_GPUS; i++) {
+		if (g_bridge_gpus[i].registered && g_bridge_gpus[i].bar0_vaddr != 0)
+			any_active = true;
+	}
+	mutex_unlock(&g_bridge_lock);
+
+	if (cleared)
+		bridge_pbdma_sync_after_clear(any_active);
 }
 
 /* Dedicated scratch list for the single non-reentrant delayed_work poller so
@@ -549,13 +590,24 @@ NV_STATUS nvUvmInterfaceRegisterGpu(const NvProcessorUuid *gpuUuid, UvmGpuPlatfo
 	if (!gpuUuid || !gpuInfo)
 		return NV_ERR_INVALID_ARGUMENT;
 	st = nv_rs_uvm_iface_register_gpu(gpuUuid->uuid, gpuInfo);
+	if (st == NV_OK && !gpuInfo->pci_dev) {
+		/* Stock nvidia-uvm.ko add_gpu()/init_parent_gpu() unconditionally
+		 * dereferences gpu_platform_info->pci_dev (dev_to_node(&pci_dev->dev)
+		 * and pci_resource_start(pci_dev, ...)). Never hand back NV_OK with
+		 * a NULL pci_dev. */
+		nv_rs_uvm_iface_unregister_gpu(gpuUuid->uuid);
+		memset(gpuInfo, 0, sizeof(*gpuInfo));
+		pr_warn_once("uvm_bridge: refusing GPU registration without a live pci_dev\n");
+		return NV_ERR_INVALID_STATE;
+	}
 	if (st == NV_OK) {
-		if (gpuInfo->pci_dev && gpuInfo->dma_addressable_limit > DMA_BIT_MASK(32))
-			(void)dma_set_mask_and_coherent(&gpuInfo->pci_dev->dev,
-							gpuInfo->dma_addressable_limit);
+		if (gpuInfo->dma_addressable_limit > DMA_BIT_MASK(32))
+			(void)dma_set_mask(&gpuInfo->pci_dev->dev,
+					   gpuInfo->dma_addressable_limit);
 		mutex_lock(&g_bridge_lock);
 		idx = bridge_gpu_find_locked(gpuUuid);
 		if (idx >= 0) {
+			g_bridge_gpus[idx].deactivated = false;
 			if (g_bridge_gpus[idx].refcount < U32_MAX)
 				g_bridge_gpus[idx].refcount++;
 		} else {
@@ -603,14 +655,8 @@ void nvUvmInterfaceUnregisterGpu(const NvProcessorUuid *gpuUuid)
 	}
 	mutex_unlock(&g_bridge_lock);
 
-	if (became_inactive) {
-		if (!any_active) {
-			atomic_set(&g_pbdma_poll_active, 0);
-			cancel_delayed_work_sync(&g_pbdma_work);
-		} else {
-			flush_delayed_work(&g_pbdma_work);
-		}
-	}
+	if (became_inactive)
+		bridge_pbdma_sync_after_clear(any_active);
 	nv_rs_uvm_iface_unregister_gpu(gpuUuid->uuid);
 }
 EXPORT_SYMBOL(nvUvmInterfaceUnregisterGpu);
@@ -1162,7 +1208,15 @@ EXPORT_SYMBOL(nvUvmInterfaceGetFbInfo);
 
 NV_STATUS nvUvmInterfaceGetEccInfo(uvmGpuDeviceHandle device, UvmGpuEccInfo *eccInfo)
 {
-	return nv_rs_uvm_iface_get_ecc_info(h2u(device), eccInfo);
+	NV_STATUS st;
+
+	if (!eccInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	st = nv_rs_uvm_iface_get_ecc_info(h2u(device), eccInfo);
+	if (st == NV_OK && eccInfo->bEccEnabled &&
+	    (!eccInfo->eccReadLocation || !eccInfo->eccErrorNotifier))
+		eccInfo->bEccEnabled = 0;
+	return st;
 }
 EXPORT_SYMBOL(nvUvmInterfaceGetEccInfo);
 
@@ -1184,7 +1238,14 @@ NV_STATUS nvUvmInterfaceInitFaultInfo(uvmGpuDeviceHandle device, UvmGpuFaultInfo
 					     &bar0_vaddr, &ring_cpu, &handle);
 	if (st == NV_OK) {
 		memset(pFaultInfo, 0, sizeof(*pFaultInfo));
-		if (bar0_vaddr != 0) {
+		if (!bar0_vaddr || !ring_cpu) {
+			/* Stock nvidia-uvm.ko reads *pFaultBufferGet, *pFaultBufferPut,
+			 * and replayable.bufferAddress directly; never expose NULL
+			 * fault buffer pointers. */
+			(void)nv_rs_uvm_iface_destroy_fault_info(h2u(device));
+			return NV_ERR_NOT_SUPPORTED;
+		}
+		{
 			u8 *bar0 = (u8 *)(uintptr_t)bar0_vaddr;
 			int gpu_idx = bridge_handle_map_get(g_bridge_devs, NV_RS_BRIDGE_MAX_DEVS, h2u(device));
 
@@ -1829,6 +1890,7 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 {
 	int i;
 
+	nv_rs_uvm_iface_set_gpu_deactivate_cb(NULL);
 	atomic_set(&g_pbdma_poll_active, 0);
 	cancel_delayed_work_sync(&g_pbdma_work);
 	bridge_chan_handoff_retiring();
@@ -1884,6 +1946,7 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 
 static int __init nv_rs_uvm_bridge_init(void)
 {
+	nv_rs_uvm_iface_set_gpu_deactivate_cb(bridge_gpu_deactivate_cb);
 	return 0;
 }
 

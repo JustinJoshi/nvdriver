@@ -49,6 +49,7 @@ REQUIRED_BRIDGE_HELPERS = frozenset({
     "nv_rs_uvm_iface_filter_live_channels",
     "nv_rs_uvm_iface_release_session_completions",
     "nv_rs_uvm_iface_retain_channel_pages",
+    "nv_rs_uvm_iface_set_gpu_deactivate_cb",
 })
 
 

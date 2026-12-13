@@ -4269,6 +4269,9 @@ fn pascal_system_wide_atomics_succeeds_while_volta_and_maxwell_return_not_suppor
 
 #[test]
 fn gv11b_dma_bits_and_volta_properties() {
+    assert_eq!(GpuProperties::dma_bits_for_arch(0x110), 40);
+    assert_eq!(GpuProperties::dma_bits_for_arch(0x120), 40);
+    assert_eq!(GpuProperties::dma_bits_for_arch(0x130), 47);
     assert_eq!(GpuProperties::dma_bits_for_arch(0x150), 40);
     assert_eq!(GpuProperties::dma_bits_for_arch(0x140), 47);
     assert_eq!(
