@@ -21,6 +21,7 @@
 #include <linux/fs.h>
 #include <linux/highmem.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
@@ -10638,7 +10639,10 @@ static bool nv_rs_rmapi_node_start_idle(int minor)
  * working as files (their clients are freed at release), but the GPU is gone from the
  * table, its devices are freed here and new opens fail. */
 /* pdev is NULL for a platform GPU, which exports no dma-buf (it has no GSP-RM). */
-static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct pci_dev *pdev)
+static bool nv_rs_rmapi_node_gpu_teardown_dev(u32 domain, u8 bus, u8 slot,
+                                              struct pci_dev *pdev,
+                                              bool bounded,
+                                              unsigned long deadline)
 {
     void (*release)(void *cookie) = NULL;
     void *cookie = NULL;
@@ -10646,24 +10650,62 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     struct device *dev = NULL;
     struct nv_rs_dmabuf_removal dmabuf_removal;
     u32 generation = 0;
+    bool dmabuf_drained = true;
+    bool start_idle = true;
+    bool worker_stopped = true;
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *caps_dir = NULL;
 #endif
     int minor;
     if (!nv_rs_rmapi_state)
-        return;
+        return true;
     /* Revoke the dma-bufs over this GPU before the device and BAR1 go, and refuse new ones until
      * it is gone. The importers are waited for without nv_rs_rmapi_lock; the pins, and those of
      * dma-bufs released meanwhile, are dropped under it. */
     if (pdev) {
-        nv_rs_dmabuf_revoke_pdev(pdev, &dmabuf_removal);
-        nv_rs_dmabuf_flush_unpins();
+        if (bounded) {
+            dmabuf_drained = nv_rs_dmabuf_revoke_pdev_bounded(pdev, &dmabuf_removal, deadline);
+            if (!dmabuf_drained || !nv_rs_dmabuf_flush_unpins_bounded(deadline)) {
+                dev_warn(&pdev->dev,
+                         "nvidia_rs: bounded shutdown timed out waiting for dma-buf revoke/unpin; skipping GSP/BAR1 teardown\n");
+                nv_rs_dmabuf_removal_done(&dmabuf_removal);
+                return false;
+            }
+        } else {
+            nv_rs_dmabuf_revoke_pdev(pdev, &dmabuf_removal);
+            nv_rs_dmabuf_flush_unpins();
+        }
+    }
+    if (bounded) {
+        /* Probe nv_rs_rmapi_lock before calling modeset/DRM teardown (which acquires
+         * nv_rs_rmapi_lock inside kms_rm_free_status) so an already-wedged lock
+         * never hangs reboot. */
+        if (!nv_rs_mutex_lock_deadline(&nv_rs_rmapi_lock, deadline)) {
+            if (pdev) {
+                dev_warn(&pdev->dev,
+                         "nvidia_rs: bounded shutdown timed out waiting for nv_rs_rmapi_lock before modeset teardown\n");
+                nv_rs_dmabuf_removal_done(&dmabuf_removal);
+            }
+            return false;
+        }
+        mutex_unlock(&nv_rs_rmapi_lock);
     }
     /* Notify modeset/DRM consumers BEFORE tearing down GSP/DMA/RM state so
      * drm_atomic_helper_shutdown() and display channels can complete cleanly. */
     nv_rs_modeset_unregister_gpu((((u32)domain & 0xffffU) << 16) |
                                  ((u32)bus << 8) | (u32)slot);
-    mutex_lock(&nv_rs_rmapi_lock);
+    if (bounded) {
+        if (!nv_rs_mutex_lock_deadline(&nv_rs_rmapi_lock, deadline)) {
+            if (pdev) {
+                dev_warn(&pdev->dev,
+                         "nvidia_rs: bounded shutdown timed out waiting for nv_rs_rmapi_lock\n");
+                nv_rs_dmabuf_removal_done(&dmabuf_removal);
+            }
+            return false;
+        }
+    } else {
+        mutex_lock(&nv_rs_rmapi_lock);
+    }
     if (pdev)
         nv_rs_dmabuf_drop_pdev_pins(pdev);
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
@@ -10689,7 +10731,8 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         /* Taken with the lock: a replacement GPU may already own this minor by the time the
          * proc entry goes away, so never read the slot back after dropping the lock. */
         caps_dir = nv_rs_rmapi_gpu_nodes[minor].caps_dir;
-        nv_rs_rmapi_gpu_nodes[minor].caps_dir = NULL;
+        if (!bounded)
+            nv_rs_rmapi_gpu_nodes[minor].caps_dir = NULL;
 #endif
     } else {
         /* Unreachable under normal platform_driver remove (runs once), yet still reclaim any
@@ -10711,25 +10754,53 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         nv_rs_rmapi_revoke_gpu_userd(minor, generation);
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);
         nv_rs_rmapi_revoke_gpu_dyn_bar1(minor, generation, remove_gpu_id);
-        wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
+        if (bounded) {
+            unsigned long rem = time_before(jiffies, deadline) ? (deadline - jiffies) : 0;
+
+            if (!nv_rs_rmapi_node_start_idle(minor) &&
+                (!rem || !wait_event_timeout(nv_rs_rmapi_owner_wq,
+                                             nv_rs_rmapi_node_start_idle(minor), rem))) {
+                start_idle = false;
+                if (dev)
+                    dev_warn(dev,
+                             "nvidia_rs: bounded shutdown timed out waiting for runtime_start_users\n");
+            }
+        } else {
+            wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
+        }
     }
     if (owner) {
-        int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
-        if (stop_err && dev)
-            dev_warn(dev, "runtime worker teardown reported error during remove (%d)\n",
-                     stop_err);
+        if (bounded) {
+            worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(
+                owner, nv_rs_deadline_remaining_ms(deadline));
+        } else {
+            int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+            if (stop_err && dev)
+                dev_warn(dev, "runtime worker teardown reported error during remove (%d)\n",
+                         stop_err);
+        }
     }
     if (dev) {
 #ifndef NV_RS_PCI_TEST_EDU
         if (!pdev)
 #endif
         {
-            nv_rs_rmapi_allocs_unmap_dev(dev);
-            nv_rs_uvm_unmap_gpu_dev(dev);
+            if (dmabuf_drained && start_idle && worker_stopped) {
+                if (bounded && pdev) {
+                    pci_clear_master(pdev);
+                    udelay(1);
+                }
+                nv_rs_rmapi_allocs_unmap_dev(dev);
+                nv_rs_uvm_unmap_gpu_dev(dev);
+            }
         }
         put_device(dev);
     }
-    if (minor >= 0) {
+    /* On host shutdown/reboot, skip proc_remove, device_destroy, and misc_deregister:
+     * node->live is already false so new opens/ioctls fail immediately, whereas
+     * misc_deregister() and proc_remove() can deadlock on kernel-global misc_mtx
+     * or /proc readers across GPUs if any open or reader is stuck. */
+    if (minor >= 0 && !bounded) {
 #ifdef CONFIG_PROC_FS
         if (nv_rs_rmapi_gpu_nodes[minor].proc_dir) {
             proc_remove(nv_rs_rmapi_gpu_nodes[minor].proc_dir);
@@ -10746,11 +10817,12 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         release(cookie);
     if (pdev)
         nv_rs_dmabuf_removal_done(&dmabuf_removal);
+    return dmabuf_drained && start_idle && worker_stopped;
 }
 
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
 {
-    nv_rs_rmapi_node_gpu_remove_dev(domain, bus, slot, NULL);
+    (void)nv_rs_rmapi_node_gpu_teardown_dev(domain, bus, slot, NULL, false, 0);
 }
 
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci)
@@ -10773,8 +10845,14 @@ void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci)
 
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
 {
-    nv_rs_rmapi_node_gpu_remove_dev(pci_domain_nr(pdev->bus), pdev->bus->number,
-                                    PCI_SLOT(pdev->devfn), pdev);
+    (void)nv_rs_rmapi_node_gpu_teardown_dev(pci_domain_nr(pdev->bus), pdev->bus->number,
+                                            PCI_SLOT(pdev->devfn), pdev, false, 0);
+}
+
+bool nv_rs_rmapi_node_gpu_shutdown(struct pci_dev *pdev, unsigned long deadline)
+{
+    return nv_rs_rmapi_node_gpu_teardown_dev(pci_domain_nr(pdev->bus), pdev->bus->number,
+                                             PCI_SLOT(pdev->devfn), pdev, true, deadline);
 }
 
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id);

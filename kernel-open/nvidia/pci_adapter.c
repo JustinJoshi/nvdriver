@@ -229,7 +229,10 @@ static void nv_rs_pci_release(struct kref *ref)
     if (p->bar1_wc) iounmap(p->bar1_wc);
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     pci_iounmap(p->pdev, p->bar0);
-    pci_disable_device(p->pdev);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    if (pci_is_enabled(p->pdev))
+#endif
+        pci_disable_device(p->pdev);
     pci_release_region(p->pdev, 0);
     if (p->retained_dma) {
         struct nv_rs_pci **link;

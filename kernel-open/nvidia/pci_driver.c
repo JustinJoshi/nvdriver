@@ -282,12 +282,28 @@ static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
            (u32)PCI_SLOT(pdev->devfn);
 }
 
-static void nv_rs_remove(struct pci_dev *pdev)
+static void nv_rs_teardown_device(struct pci_dev *pdev, bool is_shutdown)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-    if (!owner) return;
+    const unsigned int shutdown_timeout_ms = 10000;
+    unsigned long deadline = is_shutdown ? (jiffies + msecs_to_jiffies(shutdown_timeout_ms)) : 0;
+    bool acpi_idle = true;
+    bool hwmon_idle = true;
+    bool diag_idle = true;
+    bool rmapi_retired = true;
+    bool worker_stopped = true;
+    bool dma_quiesced = true;
+    bool owner_retired = true;
+
+    if (!owner) {
+        if (is_shutdown) {
+            pci_clear_master(pdev);
+            udelay(1);
+        }
+        return;
+    }
 #ifdef CONFIG_PCI_IOV
-    if (pdev->is_physfn && pci_num_vf(pdev) > 0) {
+    if (!is_shutdown && pdev->is_physfn && pci_num_vf(pdev) > 0) {
         if (pci_vfs_assigned(pdev)) {
             dev_warn(&pdev->dev,
                      "removing PF with %d assigned VFs enabled; leaving assigned VFs intact\n",
@@ -314,9 +330,126 @@ static void nv_rs_remove(struct pci_dev *pdev)
         }
     }
 #endif
-    /* No engines/IRQs are active during current preparation. Future runtime
-     * must quiesce them before this final driver-reference handoff. */
-    nv_rs_open_trace("remove-enter");
+    /* Quiesce engines, GSP-RM, modeset/DRM, and DMA before handing off the
+     * final driver reference (or clearing Bus Master on reboot/poweroff). */
+    nv_rs_open_trace(is_shutdown ? "shutdown-enter" : "remove-enter");
+
+    if (is_shutdown) {
+        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+        bool already_suspended = false;
+
+#ifdef CONFIG_PM
+        /* Linux pci_device_shutdown() only runs pm_runtime_resume() without
+         * holding a runtime PM reference; pin usage_count and drain any
+         * in-flight PM callback first so RTD3 autosuspend cannot race live
+         * GSP-RM/RMAPI teardown. */
+        pm_runtime_get_noresume(&pdev->dev);
+        pm_runtime_barrier(&pdev->dev);
+        if (lease)
+            nv_rs_pci_pm_runtime_err_stop(lease);
+#endif
+        if (lease) {
+            already_suspended = nv_rs_pci_is_suspended(lease);
+            nv_rs_pci_put(lease);
+        }
+        /* If pm_runtime_resume() failed or left the GPU in D3hot / disabled,
+         * never issue live GSP RPCs or BAR0 MMIO (e.g. baseline restores). */
+        if (already_suspended) {
+            (void)nv_rs_acpi_power_shutdown(pdev, deadline);
+            (void)nv_rs_hwmon_shutdown(pdev, deadline);
+            nv_rs_gpu_owner_begin_remove_open(owner);
+            pci_set_drvdata(pdev, NULL);
+            pci_clear_master(pdev);
+            udelay(1);
+            nv_rs_open_trace("shutdown-exit");
+            return;
+        }
+        acpi_idle = nv_rs_acpi_power_shutdown(pdev, deadline);
+        hwmon_idle = nv_rs_hwmon_shutdown(pdev, deadline);
+        /* Block new diagnostic /dev/nvidia-rs-<bdf> opens and wait boundedly
+         * without calling misc_deregister() (a wedged open on any GPU would
+         * hold kernel-global misc_mtx across all devices). */
+        nv_rs_gpu_owner_begin_remove_open(owner);
+        diag_idle = nv_rs_gpu_owner_wait_diagnostic_open(
+            owner, nv_rs_deadline_remaining_ms(deadline));
+        if (!diag_idle)
+            dev_warn(&pdev->dev,
+                     "diagnostic open did not retire within %ums during shutdown\n",
+                     shutdown_timeout_ms);
+        rmapi_retired = nv_rs_rmapi_node_gpu_shutdown(pdev, deadline);
+        pci_set_drvdata(pdev, NULL);
+        worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(
+            owner, nv_rs_deadline_remaining_ms(deadline));
+        if (!worker_stopped)
+            dev_warn(&pdev->dev,
+                     "runtime worker did not retire within %ums during shutdown\n",
+                     shutdown_timeout_ms);
+        if (acpi_idle && hwmon_idle && diag_idle && rmapi_retired && worker_stopped) {
+            int clean_err = nv_rs_gpu_pm_suspend_cleanup(nv_rs_pdev_gpu_id(pdev), true);
+            if (clean_err)
+                dev_warn(&pdev->dev,
+                         "final GSP/GA10x teardown reported error during shutdown (%d)\n",
+                         clean_err);
+        } else {
+            struct nv_rs_pci *revoke_lease = nv_rs_gpu_owner_pci_get(owner);
+
+            dev_warn(&pdev->dev,
+                     "incomplete teardown during shutdown (acpi=%d hwmon=%d diag=%d rmapi=%d worker=%d); revoking Bus Master without freeing BAR0/DMA\n",
+                     acpi_idle, hwmon_idle, diag_idle, rmapi_retired, worker_stopped);
+            if (revoke_lease) {
+                nv_rs_pci_revoke_bus_master_for_suspend(revoke_lease);
+                nv_rs_pci_put(revoke_lease);
+            }
+            pci_clear_master(pdev);
+            udelay(1);
+            nv_rs_open_trace("shutdown-exit");
+            return;
+        }
+        {
+            struct nv_rs_pci *qlease = nv_rs_gpu_owner_pci_get(owner);
+
+            if (qlease) {
+                int qerr = nv_rs_pci_quiesce_dma(qlease);
+                if (qerr == -ENODEV) {
+                    /* Non-PCIe device: clear Bus Master explicitly before unmapping DMA. */
+                    pci_clear_master(pdev);
+                    udelay(1);
+                } else if (qerr) {
+                    dma_quiesced = false;
+                    dev_warn(&pdev->dev,
+                             "PCIe DMA quiesce incomplete during shutdown (%d); keeping BAR0/DMA pinned\n",
+                             qerr);
+                }
+                nv_rs_pci_put(qlease);
+            }
+        }
+#ifndef NV_RS_PCI_TEST_EDU
+        if (dma_quiesced) {
+            struct nv_rs_pci *dlease = nv_rs_gpu_owner_pci_get(owner);
+
+            if (dlease) {
+                if (!nv_rs_rmapi_defer_pci_dma_unmap(dlease))
+                    nv_rs_rmapi_unmap_pci_dma(dlease);
+                nv_rs_pci_put(dlease);
+            }
+        }
+#endif
+        if (dma_quiesced)
+            owner_retired = nv_rs_gpu_owner_shutdown(owner, deadline);
+        if (!dma_quiesced || !owner_retired) {
+            struct nv_rs_pci *rlease = nv_rs_gpu_owner_pci_get(owner);
+
+            if (rlease) {
+                nv_rs_pci_revoke_bus_master_for_suspend(rlease);
+                nv_rs_pci_put(rlease);
+            }
+        }
+        pci_clear_master(pdev);
+        udelay(1);
+        nv_rs_open_trace("shutdown-exit");
+        return;
+    }
+
     nv_rs_acpi_power_unregister(pdev);
     nv_rs_hwmon_unregister(pdev);
     /* Block new diagnostic /dev/nvidia-rs-<bdf> opens and join any in-flight
@@ -370,6 +503,11 @@ static void nv_rs_remove(struct pci_dev *pdev)
 #endif
     nv_rs_gpu_owner_remove(owner);
     nv_rs_open_trace("remove-exit");
+}
+
+static void nv_rs_remove(struct pci_dev *pdev)
+{
+    nv_rs_teardown_device(pdev, false);
 }
 
 #ifdef CONFIG_PCI_IOV
@@ -1005,17 +1143,15 @@ static const struct dev_pm_ops nv_rs_pm_ops = {
 };
 #endif /* CONFIG_PM */
 
-/* Match stock 580.178.04 nv_pci_shutdown (nvidia/nv-pci.c:786-816): keep Bus
- * Master enabled while the bounded runtime-worker stop cleanly unloads any
- * active GSP session (which requires DMA for the unload RPC), then clear Bus
- * Master Enable once the stop completes or its deadline expires. */
+/* Parallels stock 610.43.03 nv_pci_shutdown (nvidia/nv-pci.c:2617-2654): run
+ * GPU/GSP-RM/modeset/RMAPI/DMA teardown under a single per-GPU 10s deadline
+ * while Bus Master is still enabled, then clear Bus Master Enable and wait 1us.
+ * Unlike stock nv_pci_remove_helper(pci_dev, NV_FALSE) — which aborts teardown
+ * early if usage_count != 0 — nvidia_rs tears down unconditionally with bounded
+ * waits while active fds remain guarded by nv_rs_gpu_slot_is_live_gen(). */
 static void nv_rs_shutdown(struct pci_dev *pdev)
 {
-    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-    if (owner)
-        (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
-    pci_clear_master(pdev);
-    udelay(1);
+    nv_rs_teardown_device(pdev, true);
 }
 
 static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,

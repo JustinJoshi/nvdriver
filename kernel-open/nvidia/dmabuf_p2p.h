@@ -116,6 +116,9 @@ struct nv_rs_dmabuf_removal {
  * (nv_rs_dmabuf_drop_pdev_pins(), which never waits), and once the device is gone end the
  * removal. Freeing exported memory needs no revoke: the export's pin keeps it. */
 void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal *removal);
+bool nv_rs_dmabuf_revoke_pdev_bounded(struct pci_dev *pdev,
+                                      struct nv_rs_dmabuf_removal *removal,
+                                      unsigned long deadline);
 void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev);
 void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *removal);
 
@@ -123,6 +126,7 @@ void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *removal);
  * nv_rs_rmapi_lock (a dma-buf can be released with that lock held). Flush it before the RM
  * state goes away. */
 void nv_rs_dmabuf_flush_unpins(void);
+bool nv_rs_dmabuf_flush_unpins_bounded(unsigned long deadline);
 
 /* Drop pins (rmapi_node.c, over the Rust memory table); _locked: nv_rs_rmapi_lock is held. */
 void nv_rs_dmabuf_unpin_pins_locked(const struct nv_rs_dmabuf_pin *pins, u32 num_pins);

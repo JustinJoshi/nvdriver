@@ -3,6 +3,7 @@
  * matching OpenRM 580.178.04 nv-acpi.c / osapi.c / osinit.c / kern_perf_pwr.c. */
 #include <linux/acpi.h>
 #include <linux/atomic.h>
+#include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
@@ -12,6 +13,7 @@
 #include <linux/uuid.h>
 #include <linux/workqueue.h>
 #include "acpi_power_adapter.h"
+#include "gpu_owner.h"
 #include "pci_adapter.h"
 
 #if defined(CONFIG_ACPI) && defined(CONFIG_X86)
@@ -622,7 +624,7 @@ int nv_rs_acpi_power_register(struct pci_dev *pdev)
     return 0;
 }
 
-void nv_rs_acpi_power_unregister(struct pci_dev *pdev)
+static bool nv_rs_acpi_power_teardown(struct pci_dev *pdev, bool bounded, unsigned long deadline)
 {
     struct nv_rs_acpi_slot *slot = NULL;
     acpi_handle handle = NULL;
@@ -630,9 +632,14 @@ void nv_rs_acpi_power_unregister(struct pci_dev *pdev)
     int i;
 
     if (!pdev)
-        return;
+        return true;
 
-    mutex_lock(&acpi_slots_lock);
+    if (bounded) {
+        if (!nv_rs_mutex_lock_deadline(&acpi_slots_lock, deadline))
+            return false;
+    } else {
+        mutex_lock(&acpi_slots_lock);
+    }
     for (i = 0; i < NV_RS_ACPI_MAX_GPUS; i++) {
         if (acpi_slots[i].in_use && acpi_slots[i].pdev == pdev) {
             slot = &acpi_slots[i];
@@ -646,17 +653,29 @@ void nv_rs_acpi_power_unregister(struct pci_dev *pdev)
     mutex_unlock(&acpi_slots_lock);
 
     if (!slot)
-        return;
+        return true;
 
     if (notify_installed && handle)
         acpi_remove_notify_handler(handle, ACPI_DEVICE_NOTIFY, nv_rs_acpi_dev_notify);
 
-    cancel_delayed_work_sync(&slot->dnot_work);
-    flush_work(&psr_work);
-    /* Join a running sample without expiring the timer for GPUs still bound. */
-    flush_work(&psr_retry_work.work);
-
-    mutex_lock(&acpi_slots_lock);
+    if (bounded) {
+        cancel_delayed_work(&slot->dnot_work);
+        while (work_busy(&slot->dnot_work.work) ||
+               work_busy(&psr_work) ||
+               work_busy(&psr_retry_work.work)) {
+            if (time_after_eq(jiffies, deadline))
+                return false;
+            msleep(10);
+        }
+        if (!nv_rs_mutex_lock_deadline(&acpi_slots_lock, deadline))
+            return false;
+    } else {
+        cancel_delayed_work_sync(&slot->dnot_work);
+        flush_work(&psr_work);
+        /* Join a running sample without expiring the timer for GPUs still bound. */
+        flush_work(&psr_retry_work.work);
+        mutex_lock(&acpi_slots_lock);
+    }
     slot->pdev = NULL;
     slot->dev_handle = NULL;
     slot->post_cb_valid = false;
@@ -669,6 +688,17 @@ void nv_rs_acpi_power_unregister(struct pci_dev *pdev)
     slot->pending_aux = -1;
     slot->in_use = false;
     mutex_unlock(&acpi_slots_lock);
+    return true;
+}
+
+void nv_rs_acpi_power_unregister(struct pci_dev *pdev)
+{
+    (void)nv_rs_acpi_power_teardown(pdev, false, 0);
+}
+
+bool nv_rs_acpi_power_shutdown(struct pci_dev *pdev, unsigned long deadline)
+{
+    return nv_rs_acpi_power_teardown(pdev, true, deadline);
 }
 
 void nv_rs_acpi_invalidate_gpu(u32 gpu_id)
@@ -773,6 +803,12 @@ int nv_rs_acpi_power_init(void) { return 0; }
 void nv_rs_acpi_power_exit(void) {}
 int nv_rs_acpi_power_register(struct pci_dev *pdev) { (void)pdev; return 0; }
 void nv_rs_acpi_power_unregister(struct pci_dev *pdev) { (void)pdev; }
+bool nv_rs_acpi_power_shutdown(struct pci_dev *pdev, unsigned long deadline)
+{
+    (void)pdev;
+    (void)deadline;
+    return true;
+}
 void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci) { (void)pci; }
 void nv_rs_acpi_invalidate_gpu(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_acpi_request_dnotifier(struct nv_rs_pci *pci) { (void)pci; }
