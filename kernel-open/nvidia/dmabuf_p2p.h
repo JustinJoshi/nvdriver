@@ -117,10 +117,13 @@ struct nv_rs_dmabuf_removal {
  * removal. Freeing exported memory needs no revoke: the export's pin keeps it. */
 void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal *removal);
 bool nv_rs_dmabuf_revoke_pdev_bounded(struct pci_dev *pdev,
-                                      struct nv_rs_dmabuf_removal *removal,
+                                      struct nv_rs_dmabuf_removal **removal_out,
                                       unsigned long deadline);
 void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev);
+bool nv_rs_dmabuf_drop_pdev_pins_bounded(struct pci_dev *pdev, unsigned long deadline);
 void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *removal);
+void nv_rs_dmabuf_removal_done_bounded(struct nv_rs_dmabuf_removal *removal,
+                                       unsigned long deadline);
 
 /* Pins handed back by released dma-bufs are dropped from a work item that takes
  * nv_rs_rmapi_lock (a dma-buf can be released with that lock held). Flush it before the RM

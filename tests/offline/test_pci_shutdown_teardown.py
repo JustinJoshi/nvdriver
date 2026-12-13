@@ -46,14 +46,15 @@ struct nv_rs_pci { int refs; };
 static unsigned long jiffies = 1000;
 
 enum {
-    EV_PM_GET_NORESUME = 1,
+    EV_BEGIN_SHUTDOWN = 1,
+    EV_PM_GET_NORESUME,
     EV_PM_BARRIER,
     EV_PM_ERR_STOP,
+    EV_PM_ERR_STOP_BOUNDED,
     EV_ACPI_UNREG,
     EV_ACPI_SHUTDOWN,
     EV_HWMON_UNREG,
     EV_HWMON_SHUTDOWN,
-    EV_BEGIN_REMOVE_OPEN,
     EV_WAIT_DIAG_OPEN,
     EV_UNREG_OPEN,
     EV_RMAPI_REMOVE,
@@ -61,12 +62,17 @@ enum {
     EV_SET_DRVDATA_NULL,
     EV_RT_STOP,
     EV_RT_STOP_BOUNDED,
+    EV_RMAPI_LOCK_DEADLINE,
+    EV_RMAPI_UNLOCK,
     EV_PM_SUSPEND_CLEANUP,
+    EV_PM_SUSPEND_CLEANUP_LOCKED,
     EV_QUIESCE_DMA,
+    EV_QUIESCE_DMA_BOUNDED,
     EV_UNMAP_DMA,
+    EV_UNMAP_DMA_BOUNDED,
     EV_OWNER_REMOVE,
     EV_OWNER_SHUTDOWN,
-    EV_REVOKE_BM,
+    EV_REVOKE_BM_SHUTDOWN,
     EV_CLEAR_MASTER,
     EV_UDELAY_1,
 };
@@ -74,17 +80,24 @@ enum {
 static int events[64];
 static int event_count;
 static bool stub_suspended;
+static bool stub_pm_err_idle;
 static bool stub_acpi_idle;
 static bool stub_hwmon_idle;
 static bool stub_diag_idle;
 static bool stub_rmapi_retired;
 static bool stub_worker_stopped;
+static bool stub_lock_fail_first;
+static bool stub_lock_fail_second;
+static int stub_lock_calls;
+static int stub_clean_err;
 static bool stub_defer_dma;
+static bool stub_unmap_ok;
 static int stub_quiesce_rc;
 static bool stub_owner_retired;
 static unsigned long expected_deadline;
 static struct nv_rs_pci mock_lease;
 static struct nv_rs_gpu_owner mock_owner;
+static int mock_rmapi_lock_depth;
 
 static void record(int ev)
 {
@@ -99,14 +112,21 @@ static void reset_state(struct pci_dev *pdev, struct pci_bus *bus, bool with_own
     jiffies = 1000;
     expected_deadline = jiffies + 10000;
     stub_suspended = false;
+    stub_pm_err_idle = true;
     stub_acpi_idle = true;
     stub_hwmon_idle = true;
     stub_diag_idle = true;
     stub_rmapi_retired = true;
     stub_worker_stopped = true;
+    stub_lock_fail_first = false;
+    stub_lock_fail_second = false;
+    stub_lock_calls = 0;
+    stub_clean_err = 0;
     stub_defer_dma = false;
+    stub_unmap_ok = true;
     stub_quiesce_rc = 0;
     stub_owner_retired = true;
+    mock_rmapi_lock_depth = 0;
     mock_lease.refs = 1;
     bus->number = 0x03;
     memset(pdev, 0, sizeof(*pdev));
@@ -167,10 +187,10 @@ static bool nv_rs_hwmon_shutdown(struct pci_dev *pdev, unsigned long deadline)
     record(EV_HWMON_SHUTDOWN);
     return stub_hwmon_idle;
 }
-static void nv_rs_gpu_owner_begin_remove_open(struct nv_rs_gpu_owner *o)
+static void nv_rs_gpu_owner_begin_shutdown(struct nv_rs_gpu_owner *o)
 {
     assert(o == &mock_owner);
-    record(EV_BEGIN_REMOVE_OPEN);
+    record(EV_BEGIN_SHUTDOWN);
 }
 static bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *o, unsigned int ms)
 {
@@ -216,6 +236,12 @@ static void nv_rs_pci_pm_runtime_err_stop(struct nv_rs_pci *p)
     assert(p == &mock_lease);
     record(EV_PM_ERR_STOP);
 }
+static bool nv_rs_pci_pm_runtime_err_stop_bounded(struct nv_rs_pci *p, unsigned long deadline)
+{
+    assert(p == &mock_lease && deadline == expected_deadline);
+    record(EV_PM_ERR_STOP_BOUNDED);
+    return stub_pm_err_idle;
+}
 static int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o)
 {
     assert(o == &mock_owner);
@@ -228,25 +254,48 @@ static bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, unsi
     record(EV_RT_STOP_BOUNDED);
     return stub_worker_stopped;
 }
+static bool nv_rs_rmapi_node_lock_deadline(unsigned long deadline)
+{
+    assert(deadline == expected_deadline && mock_rmapi_lock_depth == 0);
+    stub_lock_calls++;
+    record(EV_RMAPI_LOCK_DEADLINE);
+    if ((stub_lock_calls == 1 && stub_lock_fail_first) ||
+        (stub_lock_calls == 2 && stub_lock_fail_second))
+        return false;
+    mock_rmapi_lock_depth = 1;
+    return true;
+}
+static void nv_rs_rmapi_node_unlock(void)
+{
+    assert(mock_rmapi_lock_depth == 1);
+    mock_rmapi_lock_depth = 0;
+    record(EV_RMAPI_UNLOCK);
+}
 static int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing)
 {
     assert(gpu_id == 0x00000300U && removing);
     record(EV_PM_SUSPEND_CLEANUP);
     return 0;
 }
+static int nv_rs_gpu_pm_suspend_cleanup_locked(u32 gpu_id, bool removing)
+{
+    assert(gpu_id == 0x00000300U && removing && mock_rmapi_lock_depth == 1);
+    record(EV_PM_SUSPEND_CLEANUP_LOCKED);
+    return stub_clean_err;
+}
 static void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced)
 {
     assert(gpu_id == 0x00000300U && quiesced);
 }
-static void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *p)
+static void nv_rs_pci_revoke_bus_master_for_shutdown(struct nv_rs_pci *p)
 {
     assert(p == &mock_lease);
-    record(EV_REVOKE_BM);
+    record(EV_REVOKE_BM_SHUTDOWN);
 }
-static int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)
+static int nv_rs_pci_quiesce_dma_bounded(struct nv_rs_pci *p, unsigned long deadline)
 {
-    assert(p == &mock_lease);
-    record(EV_QUIESCE_DMA);
+    assert(p == &mock_lease && deadline == expected_deadline);
+    record(EV_QUIESCE_DMA_BOUNDED);
     return stub_quiesce_rc;
 }
 static bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *p)
@@ -254,10 +303,21 @@ static bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *p)
     assert(p == &mock_lease);
     return stub_defer_dma;
 }
+static bool nv_rs_rmapi_defer_pci_dma_unmap_locked(struct nv_rs_pci *p)
+{
+    assert(p == &mock_lease && mock_rmapi_lock_depth == 1);
+    return stub_defer_dma;
+}
 static void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *p)
 {
     assert(p == &mock_lease);
     record(EV_UNMAP_DMA);
+}
+static bool nv_rs_rmapi_unmap_pci_dma_bounded(struct nv_rs_pci *p, unsigned long deadline)
+{
+    assert(p == &mock_lease && deadline == expected_deadline && mock_rmapi_lock_depth == 0);
+    record(EV_UNMAP_DMA_BOUNDED);
+    return stub_unmap_ok;
 }
 static void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *o)
 {
@@ -283,28 +343,38 @@ int main(void)
     struct pci_bus bus;
     struct pci_dev pdev;
 
-    /* 1. Normal shutdown pins runtime PM first, never touches misc_deregister, and runs full
-     * bounded teardown in exact order before clearing Bus Master. */
+    /* 1. Normal shutdown publishes shutdown admission and pins runtime PM first, never touches
+     * misc_deregister, and runs full bounded teardown in exact order before clearing Bus Master. */
     reset_state(&pdev, &bus, true);
     nv_rs_shutdown(&pdev);
-    assert(pdev.drvdata == NULL && mock_lease.refs == 1);
+    assert(pdev.drvdata == NULL && mock_lease.refs == 1 && mock_rmapi_lock_depth == 0);
     assert(count_event(EV_UNREG_OPEN) == 0 && count_event(EV_ACPI_UNREG) == 0 &&
            count_event(EV_HWMON_UNREG) == 0 && count_event(EV_RMAPI_REMOVE) == 0 &&
            count_event(EV_RT_STOP) == 0 && count_event(EV_OWNER_REMOVE) == 0 &&
-           count_event(EV_REVOKE_BM) == 0);
+           count_event(EV_PM_ERR_STOP) == 0 && count_event(EV_PM_SUSPEND_CLEANUP) == 0 &&
+           count_event(EV_UNMAP_DMA) == 0 && count_event(EV_REVOKE_BM_SHUTDOWN) == 0);
+    assert(count_event(EV_BEGIN_SHUTDOWN) == 1 && count_event(EV_PM_GET_NORESUME) == 1 &&
+           count_event(EV_PM_BARRIER) == 1 && count_event(EV_PM_ERR_STOP_BOUNDED) == 1 &&
+           count_event(EV_ACPI_SHUTDOWN) == 1 && count_event(EV_HWMON_SHUTDOWN) == 1 &&
+           count_event(EV_WAIT_DIAG_OPEN) == 1 && count_event(EV_RMAPI_SHUTDOWN) == 1 &&
+           count_event(EV_SET_DRVDATA_NULL) == 1 && count_event(EV_RT_STOP_BOUNDED) == 1 &&
+           count_event(EV_PM_SUSPEND_CLEANUP_LOCKED) == 1 &&
+           count_event(EV_QUIESCE_DMA_BOUNDED) == 1 &&
+           count_event(EV_UNMAP_DMA_BOUNDED) == 1 && count_event(EV_OWNER_SHUTDOWN) == 1 &&
+           count_event(EV_CLEAR_MASTER) == 1 && count_event(EV_UDELAY_1) == 1);
+    assert(find_event(EV_BEGIN_SHUTDOWN) < find_event(EV_PM_GET_NORESUME));
     assert(find_event(EV_PM_GET_NORESUME) < find_event(EV_PM_BARRIER));
-    assert(find_event(EV_PM_BARRIER) < find_event(EV_PM_ERR_STOP));
-    assert(find_event(EV_PM_ERR_STOP) < find_event(EV_ACPI_SHUTDOWN));
+    assert(find_event(EV_PM_BARRIER) < find_event(EV_PM_ERR_STOP_BOUNDED));
+    assert(find_event(EV_PM_ERR_STOP_BOUNDED) < find_event(EV_ACPI_SHUTDOWN));
     assert(find_event(EV_ACPI_SHUTDOWN) < find_event(EV_HWMON_SHUTDOWN));
-    assert(find_event(EV_HWMON_SHUTDOWN) < find_event(EV_BEGIN_REMOVE_OPEN));
-    assert(find_event(EV_BEGIN_REMOVE_OPEN) < find_event(EV_WAIT_DIAG_OPEN));
+    assert(find_event(EV_HWMON_SHUTDOWN) < find_event(EV_WAIT_DIAG_OPEN));
     assert(find_event(EV_WAIT_DIAG_OPEN) < find_event(EV_RMAPI_SHUTDOWN));
     assert(find_event(EV_RMAPI_SHUTDOWN) < find_event(EV_SET_DRVDATA_NULL));
     assert(find_event(EV_SET_DRVDATA_NULL) < find_event(EV_RT_STOP_BOUNDED));
-    assert(find_event(EV_RT_STOP_BOUNDED) < find_event(EV_PM_SUSPEND_CLEANUP));
-    assert(find_event(EV_PM_SUSPEND_CLEANUP) < find_event(EV_QUIESCE_DMA));
-    assert(find_event(EV_QUIESCE_DMA) < find_event(EV_UNMAP_DMA));
-    assert(find_event(EV_UNMAP_DMA) < find_event(EV_OWNER_SHUTDOWN));
+    assert(find_event(EV_RT_STOP_BOUNDED) < find_event(EV_PM_SUSPEND_CLEANUP_LOCKED));
+    assert(find_event(EV_PM_SUSPEND_CLEANUP_LOCKED) < find_event(EV_QUIESCE_DMA_BOUNDED));
+    assert(find_event(EV_QUIESCE_DMA_BOUNDED) < find_event(EV_UNMAP_DMA_BOUNDED));
+    assert(find_event(EV_UNMAP_DMA_BOUNDED) < find_event(EV_OWNER_SHUTDOWN));
     assert(find_event(EV_OWNER_SHUTDOWN) < find_event(EV_CLEAR_MASTER));
     assert(find_event(EV_CLEAR_MASTER) < find_event(EV_UDELAY_1));
 
@@ -313,19 +383,34 @@ int main(void)
     nv_rs_shutdown(&pdev);
     assert(event_count == 2 && events[0] == EV_CLEAR_MASTER && events[1] == EV_UDELAY_1);
 
-    /* 3. Device already suspended (D3hot / failed pm_runtime_resume) skips all live MMIO/GSP. */
+    /* 3. Device already suspended (D3hot / failed pm_runtime_resume) skips all live MMIO/GSP
+     * while still publishing shutdown admission and revoking Bus Master cleanly. */
     reset_state(&pdev, &bus, true);
     stub_suspended = true;
     nv_rs_shutdown(&pdev);
-    assert(pdev.drvdata == NULL && mock_lease.refs == 1);
-    assert(count_event(EV_PM_GET_NORESUME) == 1 && count_event(EV_PM_BARRIER) == 1);
-    assert(count_event(EV_RMAPI_SHUTDOWN) == 0 && count_event(EV_PM_SUSPEND_CLEANUP) == 0 &&
-           count_event(EV_QUIESCE_DMA) == 0 && count_event(EV_UNMAP_DMA) == 0 &&
+    assert(pdev.drvdata == NULL && mock_lease.refs == 1 && mock_rmapi_lock_depth == 0);
+    assert(count_event(EV_BEGIN_SHUTDOWN) == 1 && count_event(EV_PM_GET_NORESUME) == 1 &&
+           count_event(EV_PM_BARRIER) == 1 && count_event(EV_PM_ERR_STOP_BOUNDED) == 1);
+    assert(count_event(EV_RMAPI_SHUTDOWN) == 0 && count_event(EV_PM_SUSPEND_CLEANUP_LOCKED) == 0 &&
+           count_event(EV_QUIESCE_DMA_BOUNDED) == 0 && count_event(EV_UNMAP_DMA_BOUNDED) == 0 &&
            count_event(EV_OWNER_SHUTDOWN) == 0);
-    assert(count_event(EV_CLEAR_MASTER) == 1 && count_event(EV_UDELAY_1) == 1);
+    assert(count_event(EV_REVOKE_BM_SHUTDOWN) == 1 && count_event(EV_CLEAR_MASTER) == 1 &&
+           count_event(EV_UDELAY_1) == 1);
+
+    /* 3b. Bounded runtime-PM recovery worker timeout skips all live teardown and revokes BM. */
+    reset_state(&pdev, &bus, true);
+    stub_pm_err_idle = false;
+    nv_rs_shutdown(&pdev);
+    assert(pdev.drvdata == NULL && mock_lease.refs == 1 && mock_rmapi_lock_depth == 0);
+    assert(count_event(EV_BEGIN_SHUTDOWN) == 1 && count_event(EV_PM_ERR_STOP_BOUNDED) == 1);
+    assert(count_event(EV_ACPI_SHUTDOWN) == 0 && count_event(EV_RMAPI_SHUTDOWN) == 0 &&
+           count_event(EV_PM_SUSPEND_CLEANUP_LOCKED) == 0 && count_event(EV_OWNER_SHUTDOWN) == 0);
+    assert(count_event(EV_REVOKE_BM_SHUTDOWN) == 1 && count_event(EV_CLEAR_MASTER) == 1 &&
+           count_event(EV_UDELAY_1) == 1);
 
     /* 4. Diagnostic open / ACPI / hwmon / RMAPI / worker timeouts skip BAR0/DMA free and
-     * revoke Bus Master cleanly without calling misc_deregister. */
+     * revoke Bus Master cleanly without calling misc_deregister; diagnostic timeout MUST
+     * skip RMAPI/GSP teardown altogether. */
     for (int mode = 0; mode < 5; mode++) {
         reset_state(&pdev, &bus, true);
         if (mode == 0) stub_diag_idle = false;
@@ -334,52 +419,76 @@ int main(void)
         if (mode == 3) stub_rmapi_retired = false;
         if (mode == 4) stub_worker_stopped = false;
         nv_rs_shutdown(&pdev);
-        assert(mock_lease.refs == 1 && pdev.drvdata == NULL);
-        assert(count_event(EV_UNREG_OPEN) == 0);
-        assert(count_event(EV_PM_SUSPEND_CLEANUP) == 0 && count_event(EV_QUIESCE_DMA) == 0);
-        assert(count_event(EV_UNMAP_DMA) == 0 && count_event(EV_OWNER_SHUTDOWN) == 0);
-        assert(count_event(EV_REVOKE_BM) == 1 && count_event(EV_CLEAR_MASTER) == 1 &&
+        assert(mock_lease.refs == 1 && pdev.drvdata == NULL && mock_rmapi_lock_depth == 0);
+        assert(count_event(EV_BEGIN_SHUTDOWN) == 1 && count_event(EV_UNREG_OPEN) == 0);
+        if (mode == 0)
+            assert(count_event(EV_RMAPI_SHUTDOWN) == 0 && count_event(EV_RT_STOP_BOUNDED) == 0);
+        assert(count_event(EV_PM_SUSPEND_CLEANUP_LOCKED) == 0 &&
+               count_event(EV_QUIESCE_DMA_BOUNDED) == 0);
+        assert(count_event(EV_UNMAP_DMA_BOUNDED) == 0 && count_event(EV_OWNER_SHUTDOWN) == 0);
+        assert(count_event(EV_REVOKE_BM_SHUTDOWN) == 1 && count_event(EV_CLEAR_MASTER) == 1 &&
                count_event(EV_UDELAY_1) == 1);
     }
 
-    /* 5. Incomplete PCIe DMA quiesce (-ETIMEDOUT) keeps DMA/BAR0 pinned and revokes Bus Master. */
-    reset_state(&pdev, &bus, true);
-    stub_quiesce_rc = -ETIMEDOUT;
-    nv_rs_shutdown(&pdev);
-    assert(mock_lease.refs == 1);
-    assert(count_event(EV_QUIESCE_DMA) == 1);
-    assert(count_event(EV_UNMAP_DMA) == 0 && count_event(EV_OWNER_SHUTDOWN) == 0);
-    assert(count_event(EV_REVOKE_BM) == 1 && count_event(EV_CLEAR_MASTER) == 1 &&
-           count_event(EV_UDELAY_1) == 1);
+    /* 4b. Final GSP cleanup error or RMAPI-lock timeout routes to incomplete teardown before
+     * DMA quiesce/unmap or owner retirement. */
+    for (int mode = 0; mode < 2; mode++) {
+        reset_state(&pdev, &bus, true);
+        if (mode == 0) stub_clean_err = -EIO;
+        if (mode == 1) stub_lock_fail_first = true;
+        nv_rs_shutdown(&pdev);
+        assert(mock_lease.refs == 1 && pdev.drvdata == NULL && mock_rmapi_lock_depth == 0);
+        assert(count_event(EV_QUIESCE_DMA_BOUNDED) == 0 &&
+               count_event(EV_UNMAP_DMA_BOUNDED) == 0 && count_event(EV_OWNER_SHUTDOWN) == 0);
+        assert(count_event(EV_REVOKE_BM_SHUTDOWN) == 1 && count_event(EV_CLEAR_MASTER) == 1 &&
+               count_event(EV_UDELAY_1) == 1);
+    }
+
+    /* 5. Incomplete PCIe DMA quiesce (-ETIMEDOUT) or DMA-unmap lock/drain timeout keeps
+     * DMA/BAR0 pinned and revokes Bus Master. */
+    for (int mode = 0; mode < 3; mode++) {
+        reset_state(&pdev, &bus, true);
+        if (mode == 0) stub_quiesce_rc = -ETIMEDOUT;
+        if (mode == 1) stub_lock_fail_second = true;
+        if (mode == 2) stub_unmap_ok = false;
+        nv_rs_shutdown(&pdev);
+        assert(mock_lease.refs == 1 && mock_rmapi_lock_depth == 0);
+        assert(count_event(EV_QUIESCE_DMA_BOUNDED) == 1 && count_event(EV_OWNER_SHUTDOWN) == 0);
+        assert(count_event(EV_REVOKE_BM_SHUTDOWN) == 1 && count_event(EV_CLEAR_MASTER) == 1 &&
+               count_event(EV_UDELAY_1) == 1);
+    }
 
     /* 6. Non-PCIe device (-ENODEV from quiesce) MUST clear Bus Master BEFORE unmapping DMA. */
     reset_state(&pdev, &bus, true);
     stub_quiesce_rc = -ENODEV;
     nv_rs_shutdown(&pdev);
-    assert(mock_lease.refs == 1);
-    assert(find_event(EV_QUIESCE_DMA) < find_event(EV_CLEAR_MASTER));
-    assert(find_event(EV_CLEAR_MASTER) < find_event(EV_UNMAP_DMA));
-    assert(find_event(EV_UNMAP_DMA) < find_event(EV_OWNER_SHUTDOWN));
-    assert(count_event(EV_REVOKE_BM) == 0);
+    assert(mock_lease.refs == 1 && mock_rmapi_lock_depth == 0);
+    assert(count_event(EV_QUIESCE_DMA_BOUNDED) == 1 && count_event(EV_REVOKE_BM_SHUTDOWN) == 1 &&
+           count_event(EV_UNMAP_DMA_BOUNDED) == 1 && count_event(EV_OWNER_SHUTDOWN) == 1);
+    assert(find_event(EV_QUIESCE_DMA_BOUNDED) < find_event(EV_REVOKE_BM_SHUTDOWN));
+    assert(find_event(EV_REVOKE_BM_SHUTDOWN) < find_event(EV_CLEAR_MASTER));
+    assert(find_event(EV_CLEAR_MASTER) < find_event(EV_UNMAP_DMA_BOUNDED));
+    assert(find_event(EV_UNMAP_DMA_BOUNDED) < find_event(EV_OWNER_SHUTDOWN));
 
     /* 7. Owner shutdown timeout revokes Bus Master and clears master cleanly. */
     reset_state(&pdev, &bus, true);
     stub_owner_retired = false;
     nv_rs_shutdown(&pdev);
-    assert(mock_lease.refs == 1);
-    assert(count_event(EV_OWNER_SHUTDOWN) == 1 && count_event(EV_REVOKE_BM) == 1 &&
+    assert(mock_lease.refs == 1 && mock_rmapi_lock_depth == 0);
+    assert(count_event(EV_OWNER_SHUTDOWN) == 1 && count_event(EV_REVOKE_BM_SHUTDOWN) == 1 &&
            count_event(EV_CLEAR_MASTER) == 1 && count_event(EV_UDELAY_1) == 1);
 
     /* 8. Normal .remove preserves existing unbounded remove path. */
     reset_state(&pdev, &bus, true);
     nv_rs_remove(&pdev);
-    assert(pdev.drvdata == NULL && mock_lease.refs == 1);
+    assert(pdev.drvdata == NULL && mock_lease.refs == 1 && mock_rmapi_lock_depth == 0);
     assert(count_event(EV_ACPI_UNREG) == 1 && count_event(EV_HWMON_UNREG) == 1 &&
            count_event(EV_UNREG_OPEN) == 1 && count_event(EV_RMAPI_REMOVE) == 1 &&
            count_event(EV_RT_STOP) == 1 && count_event(EV_PM_SUSPEND_CLEANUP) == 1 &&
            count_event(EV_UNMAP_DMA) == 1 && count_event(EV_OWNER_REMOVE) == 1);
-    assert(count_event(EV_RMAPI_SHUTDOWN) == 0 && count_event(EV_QUIESCE_DMA) == 0 &&
-           count_event(EV_OWNER_SHUTDOWN) == 0 && count_event(EV_UDELAY_1) == 0);
+    assert(count_event(EV_BEGIN_SHUTDOWN) == 0 && count_event(EV_RMAPI_SHUTDOWN) == 0 &&
+           count_event(EV_QUIESCE_DMA_BOUNDED) == 0 && count_event(EV_OWNER_SHUTDOWN) == 0 &&
+           count_event(EV_UDELAY_1) == 0);
 
     return 0;
 }

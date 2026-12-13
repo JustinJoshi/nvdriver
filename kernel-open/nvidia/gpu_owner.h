@@ -28,6 +28,10 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *, const struct nv_rs_probe_info *, 
 int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *);
 /* Block new diagnostic /dev/nvidia-rs-<bdf> opens without taking misc_mtx. */
 void nv_rs_gpu_owner_begin_remove_open(struct nv_rs_gpu_owner *);
+/* Publish host-shutdown admission barrier before any timed drain so neither
+ * diagnostic opens nor RMAPI runtime_start can restart engines after shutdown starts. */
+void nv_rs_gpu_owner_begin_shutdown(struct nv_rs_gpu_owner *);
+bool nv_rs_gpu_owner_is_shutting_down(const struct nv_rs_gpu_owner *);
 /* Block new diagnostic /dev/nvidia-rs-<bdf> opens and join any in-flight open callback. */
 void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *);
 bool nv_rs_gpu_owner_trylock_diagnostic_open(struct nv_rs_gpu_owner *owner);

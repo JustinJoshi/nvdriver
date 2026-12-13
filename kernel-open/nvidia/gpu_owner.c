@@ -28,6 +28,9 @@ extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_has_resume_failed(const void *storage);
 extern bool nv_rs_gpu_pm_retry_dma_leases(u32 gpu_id);
+extern bool nv_rs_gpu_pm_retry_dma_leases_locked(u32 gpu_id);
+extern bool nv_rs_rmapi_node_lock_deadline(unsigned long deadline);
+extern void nv_rs_rmapi_node_unlock(void);
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
@@ -1064,6 +1067,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     int err, slot = -1, i;
     if (!owner || !runtime_engines)
         return 0;
+    if (smp_load_acquire(&owner->shutting_down))
+        return -ENODEV;
     /* Acquire a runtime-PM power reference BEFORE taking runtime_lock so any
      * concurrent runtime suspend finishes first and no new runtime suspend can
      * start while startup waits on runtime_ready (breaks the AB-BA deadlock
@@ -1079,6 +1084,12 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         return err;
     }
     mutex_lock(&owner->runtime_lock);
+    if (smp_load_acquire(&owner->shutting_down)) {
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return -ENODEV;
+    }
     if (READ_ONCE(owner->runtime_started)) {
         err = owner->runtime_error;
         mutex_unlock(&owner->runtime_lock);
@@ -1639,6 +1650,19 @@ void nv_rs_gpu_owner_begin_remove_open(struct nv_rs_gpu_owner *owner)
     smp_store_release(&owner->open_removing, true);
 }
 
+void nv_rs_gpu_owner_begin_shutdown(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner)
+        return;
+    smp_store_release(&owner->shutting_down, true);
+    smp_store_release(&owner->open_removing, true);
+}
+
+bool nv_rs_gpu_owner_is_shutting_down(const struct nv_rs_gpu_owner *owner)
+{
+    return owner && smp_load_acquire(&owner->shutting_down);
+}
+
 void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *owner)
 {
     if (!owner)
@@ -1697,14 +1721,27 @@ static bool nv_rs_gpu_owner_teardown(struct nv_rs_gpu_owner *owner,
     }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
-    if (!nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci))) {
-        if (!bounded) {
-            owner->retiring_dma = true;
-            schedule_retry(owner);
-        } else {
+    if (bounded) {
+        bool dma_retired;
+
+        if (!nv_rs_rmapi_node_lock_deadline(deadline)) {
+            pr_warn("nvidia_rs: bounded shutdown timed out waiting for nv_rs_rmapi_lock before DMA lease retry\n");
+            return false;
+        }
+        dma_retired = nv_rs_gpu_pm_retry_dma_leases_locked(nv_rs_pci_gpu_id(owner->pci));
+        nv_rs_rmapi_node_unlock();
+        if (!dma_retired) {
             pr_warn("nvidia_rs: retaining unretired GPU DMA leases across shutdown\n");
             return false;
         }
+        /* Keep owner storage alive while owner->open_device remains registered
+         * on Linux's global misc_list (misc_deregister was intentionally skipped
+         * to avoid blocking on kernel-global misc_mtx during host shutdown). */
+        if (!owner->open_registered)
+            nv_rs_gpu_release_driver(owner->gpu);
+    } else if (!nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci))) {
+        owner->retiring_dma = true;
+        schedule_retry(owner);
     } else {
         nv_rs_gpu_release_driver(owner->gpu);
     }
