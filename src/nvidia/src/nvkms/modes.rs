@@ -557,9 +557,24 @@ fn synthesize_standard_timing(
     }
 }
 
-/// Exact CTA-861-G Short Video Descriptor (VIC `1..=127`, `193..=219`) timing lookup
-/// matching stock 580.178.04 / 620.85.02 `EIA861B[]` + `RRx1kToPclk` + `NVT_TIMINGtoNvModeTimings`.
+/// The CTA-861-G timing for `vic` when it fits the limits the other EDID timing sources are
+/// held to. A code whose mode `NVKMS_IOCTL_VALIDATE_MODE_INDEX` can never accept is not
+/// offered, so an EDID holding only such codes still gets the fallback list.
 fn cta_vic_timing(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
+    let timing = cta_vic_table(vic, w_mm, h_mm)?;
+    validate_mode_timing(
+        &timing,
+        MAX_DISPLAY_WIDTH,
+        MAX_DISPLAY_HEIGHT,
+        MAX_PIXEL_CLOCK_KHZ,
+    )
+    .ok()?;
+    Some(timing)
+}
+
+/// Exact CTA-861-G Short Video Descriptor (VIC `1..=127`, `193..=219`) timing table
+/// matching stock 580.178.04 / 620.85.02 `EIA861B[]` + `RRx1kToPclk` + `NVT_TIMINGtoNvModeTimings`.
+fn cta_vic_table(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
     const POS: u32 = MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC;
     const NEG: u32 = MODE_FLAG_NHSYNC | MODE_FLAG_NVSYNC;
     const NEG_I: u32 = NEG | MODE_FLAG_INTERLACE;
@@ -1756,7 +1771,20 @@ mod tests {
         let mut mode = NvkmsModeTiming::default();
         for &(vics, clock, rate, h, v, flags) in cases {
             let edid = cta_video_edid(vics);
-            assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+            if clock > MAX_PIXEL_CLOCK_KHZ {
+                // In the table, but not offered: the ioctl could never accept it.
+                for &vic in vics {
+                    assert!(cta_vic_timing(vic, 0, 0).is_none(), "VIC {vic}");
+                }
+                mode = cta_vic_table(vics[0], 0, 0).unwrap_or_else(|| panic!("VICs {vics:?}"));
+            } else {
+                assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+                assert_eq!(
+                    validate_mode_index_from_edid(&edid, 1, &mut NvkmsModeTiming::default()),
+                    1,
+                    "VICs {vics:?}"
+                );
+            }
             assert_eq!(
                 (mode.pixel_clock_khz, mode.refresh_mhz),
                 (clock, rate),
@@ -1773,17 +1801,52 @@ mod tests {
                 "VICs {vics:?}"
             );
             assert_eq!(mode.flags, flags, "VICs {vics:?}");
-            assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
         }
+    }
+
+    #[test]
+    fn cta_video_codes_above_the_clock_limit_do_not_replace_the_fallback_list() {
+        let mut mode = NvkmsModeTiming::default();
+        // VIC 200 (7680x4320 at 100 Hz) needs 4,752 MHz, above MAX_PIXEL_CLOCK_KHZ.
+        let only_over_limit = cta_video_edid(&[200]);
+        let fallback_count = FALLBACK_MODES.len() as u32;
+        for index in 0..fallback_count {
+            assert_eq!(
+                validate_mode_index_from_edid(&only_over_limit, index, &mut mode),
+                0
+            );
+            assert_eq!(mode.source, MODE_SOURCE_VESA, "index {index}");
+        }
+        assert_eq!(
+            validate_mode_index_from_edid(&only_over_limit, fallback_count, &mut mode),
+            1
+        );
+
+        // A usable code beside it is the only mode offered.
+        let mixed = cta_video_edid(&[200, 16]);
+        assert_eq!(validate_mode_index_from_edid(&mixed, 0, &mut mode), 0);
+        assert_eq!(
+            (mode.hdisplay, mode.vdisplay, mode.source),
+            (1920, 1080, MODE_SOURCE_EDID)
+        );
+        assert_eq!(validate_mode_index_from_edid(&mixed, 1, &mut mode), 1);
     }
 
     #[test]
     fn cta_vic_table_covers_every_valid_code_and_rejects_forbidden_and_reserved() {
         let mut valid_count = 0usize;
+        let mut offered_count = 0usize;
         for vic in 0u8..=255 {
             let expected_some = (1..=127).contains(&vic) || (193..=219).contains(&vic);
-            let res = cta_vic_timing(vic, 600, 340);
+            let res = cta_vic_table(vic, 600, 340);
             assert_eq!(res.is_some(), expected_some, "VIC {vic}");
+            let offered = cta_vic_timing(vic, 600, 340);
+            assert_eq!(
+                offered.is_some(),
+                res.is_some_and(|m| m.pixel_clock_khz <= MAX_PIXEL_CLOCK_KHZ),
+                "VIC {vic}"
+            );
+            offered_count += usize::from(offered.is_some());
             if let Some(m) = res {
                 valid_count += 1;
                 assert!(
@@ -1801,6 +1864,8 @@ mod tests {
             }
         }
         assert_eq!(valid_count, 154);
+        // 200, 201, 208, 209 and 213..=217 are above MAX_PIXEL_CLOCK_KHZ.
+        assert_eq!(offered_count, 145);
 
         // A real desktop monitor's CTA Video Data Block (15 SVDs including VIC 7, 22, 33).
         let edid = cta_video_edid(&[1, 3, 4, 5, 7, 16, 18, 19, 20, 22, 31, 32, 33, 34, 63]);
