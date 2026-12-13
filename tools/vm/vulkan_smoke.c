@@ -58,8 +58,10 @@ typedef uint64_t VkFramebuffer;
 
 enum {
     VK_SUCCESS = 0,
+    VK_TIMEOUT = 2,
     VK_INCOMPLETE = 5,
     VK_ERROR_OUT_OF_HOST_MEMORY = -1,
+    VK_ERROR_DEVICE_LOST = -4,
     VK_STRUCTURE_TYPE_APPLICATION_INFO = 0,
     VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 1,
     VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO = 2,
@@ -1627,44 +1629,63 @@ int main(int argc, char **argv) {
     printf("VK_COMPUTE_OK dwords=%u sample0=%u sample255=%u\n", N, mapped[0], mapped[N - 1]);
 
     // ---- Test 3: Hardware SPIR-V 3D Graphics Pipeline Draw (Color + Depth + Z-Test) ----
+    int gfx_rc = 0;
+    bool gfx_can_destroy = true;
     if (!qf_has_graphics) {
         printf("VK_GRAPHICS_SKIP reason=no_graphics_queue\n");
     } else {
-        void (*fn_vkGetPhysicalDeviceFormatProperties)(VkPhysicalDevice, uint32_t, VkFormatProperties *);
-        VkResult (*fn_vkCreateImage)(VkDevice, const VkImageCreateInfo *, const void *, VkImage *);
-        void (*fn_vkDestroyImage)(VkDevice, VkImage, const void *);
-        void (*fn_vkGetImageMemoryRequirements)(VkDevice, VkImage, VkMemoryRequirements *);
-        VkResult (*fn_vkBindImageMemory)(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize);
-        VkResult (*fn_vkCreateImageView)(VkDevice, const VkImageViewCreateInfo *, const void *, VkImageView *);
-        void (*fn_vkDestroyImageView)(VkDevice, VkImageView, const void *);
-        VkResult (*fn_vkCreateRenderPass)(VkDevice, const VkRenderPassCreateInfo *, const void *, VkRenderPass *);
-        void (*fn_vkDestroyRenderPass)(VkDevice, VkRenderPass, const void *);
-        VkResult (*fn_vkCreateFramebuffer)(VkDevice, const VkFramebufferCreateInfo *, const void *, VkFramebuffer *);
-        void (*fn_vkDestroyFramebuffer)(VkDevice, VkFramebuffer, const void *);
-        VkResult (*fn_vkCreateGraphicsPipelines)(VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo *, const void *, VkPipeline *);
-        void (*fn_vkCmdBeginRenderPass)(VkCommandBuffer, const VkRenderPassBeginInfo *, uint32_t);
-        void (*fn_vkCmdEndRenderPass)(VkCommandBuffer);
-        void (*fn_vkCmdBindVertexBuffers)(VkCommandBuffer, uint32_t, uint32_t, const VkBuffer *, const VkDeviceSize *);
-        void (*fn_vkCmdDraw)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
-        void (*fn_vkCmdCopyImageToBuffer)(VkCommandBuffer, VkImage, uint32_t, VkBuffer, uint32_t, const VkBufferImageCopy *);
+        void (*fn_vkGetPhysicalDeviceFormatProperties)(VkPhysicalDevice, uint32_t, VkFormatProperties *) = NULL;
+        VkResult (*fn_vkCreateImage)(VkDevice, const VkImageCreateInfo *, const void *, VkImage *) = NULL;
+        void (*fn_vkDestroyImage)(VkDevice, VkImage, const void *) = NULL;
+        void (*fn_vkGetImageMemoryRequirements)(VkDevice, VkImage, VkMemoryRequirements *) = NULL;
+        VkResult (*fn_vkBindImageMemory)(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize) = NULL;
+        VkResult (*fn_vkCreateImageView)(VkDevice, const VkImageViewCreateInfo *, const void *, VkImageView *) = NULL;
+        void (*fn_vkDestroyImageView)(VkDevice, VkImageView, const void *) = NULL;
+        VkResult (*fn_vkCreateRenderPass)(VkDevice, const VkRenderPassCreateInfo *, const void *, VkRenderPass *) = NULL;
+        void (*fn_vkDestroyRenderPass)(VkDevice, VkRenderPass, const void *) = NULL;
+        VkResult (*fn_vkCreateFramebuffer)(VkDevice, const VkFramebufferCreateInfo *, const void *, VkFramebuffer *) = NULL;
+        void (*fn_vkDestroyFramebuffer)(VkDevice, VkFramebuffer, const void *) = NULL;
+        VkResult (*fn_vkCreateGraphicsPipelines)(VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo *, const void *, VkPipeline *) = NULL;
+        void (*fn_vkCmdBeginRenderPass)(VkCommandBuffer, const VkRenderPassBeginInfo *, uint32_t) = NULL;
+        void (*fn_vkCmdEndRenderPass)(VkCommandBuffer) = NULL;
+        void (*fn_vkCmdBindVertexBuffers)(VkCommandBuffer, uint32_t, uint32_t, const VkBuffer *, const VkDeviceSize *) = NULL;
+        void (*fn_vkCmdDraw)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) = NULL;
+        void (*fn_vkCmdCopyImageToBuffer)(VkCommandBuffer, VkImage, uint32_t, VkBuffer, uint32_t, const VkBufferImageCopy *) = NULL;
 
-        VK_LOAD(vkGetPhysicalDeviceFormatProperties);
-        VK_LOAD(vkCreateImage);
-        VK_LOAD(vkDestroyImage);
-        VK_LOAD(vkGetImageMemoryRequirements);
-        VK_LOAD(vkBindImageMemory);
-        VK_LOAD(vkCreateImageView);
-        VK_LOAD(vkDestroyImageView);
-        VK_LOAD(vkCreateRenderPass);
-        VK_LOAD(vkDestroyRenderPass);
-        VK_LOAD(vkCreateFramebuffer);
-        VK_LOAD(vkDestroyFramebuffer);
-        VK_LOAD(vkCreateGraphicsPipelines);
-        VK_LOAD(vkCmdBeginRenderPass);
-        VK_LOAD(vkCmdEndRenderPass);
-        VK_LOAD(vkCmdBindVertexBuffers);
-        VK_LOAD(vkCmdDraw);
-        VK_LOAD(vkCmdCopyImageToBuffer);
+        VkImage color_img = 0, depth_img = 0;
+        VkDeviceMemory color_mem = 0, depth_mem = 0;
+        VkImageView color_view = 0, depth_view = 0;
+        VkBuffer vtx_dev_buf = 0, gfx_host_buf = 0;
+        VkDeviceMemory vtx_mem = 0, gfx_host_mem = 0;
+        uint8_t *gfx_host_ptr = NULL;
+        VkRenderPass rpass = 0;
+        VkFramebuffer fb = 0;
+        VkShaderModule vs = 0, fs = 0;
+        VkPipelineLayout gfx_pl = 0;
+        VkPipeline gfx_pipe = 0;
+        bool gfx_submitted = false;
+        bool gfx_completed = false;
+
+#define GFX_LOAD(name) do { fn_##name = dlsym(lib, #name); if (!fn_##name) { fprintf(stderr, "missing %s\n", #name); gfx_rc = 1; goto gfx_cleanup; } } while (0)
+#define GFX_CHECK(expr) do { VkResult _r = (expr); if (_r != VK_SUCCESS) { fprintf(stderr, "FAIL %s -> %d\n", #expr, _r); gfx_rc = 1; goto gfx_cleanup; } } while (0)
+
+        GFX_LOAD(vkGetPhysicalDeviceFormatProperties);
+        GFX_LOAD(vkCreateImage);
+        GFX_LOAD(vkDestroyImage);
+        GFX_LOAD(vkGetImageMemoryRequirements);
+        GFX_LOAD(vkBindImageMemory);
+        GFX_LOAD(vkCreateImageView);
+        GFX_LOAD(vkDestroyImageView);
+        GFX_LOAD(vkCreateRenderPass);
+        GFX_LOAD(vkDestroyRenderPass);
+        GFX_LOAD(vkCreateFramebuffer);
+        GFX_LOAD(vkDestroyFramebuffer);
+        GFX_LOAD(vkCreateGraphicsPipelines);
+        GFX_LOAD(vkCmdBeginRenderPass);
+        GFX_LOAD(vkCmdEndRenderPass);
+        GFX_LOAD(vkCmdBindVertexBuffers);
+        GFX_LOAD(vkCmdDraw);
+        GFX_LOAD(vkCmdCopyImageToBuffer);
 
         const uint32_t W = 64, H = 64;
         const VkDeviceSize img_bytes = (VkDeviceSize)W * H * 4u;
@@ -1701,9 +1722,8 @@ int main(int argc, char **argv) {
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         };
-        VkImage color_img = 0, depth_img = 0;
-        VK_CHECK(fn_vkCreateImage(dev, &color_ici, NULL, &color_img));
-        VK_CHECK(fn_vkCreateImage(dev, &depth_ici, NULL, &depth_img));
+        GFX_CHECK(fn_vkCreateImage(dev, &color_ici, NULL, &color_img));
+        GFX_CHECK(fn_vkCreateImage(dev, &depth_ici, NULL, &depth_img));
 
         VkMemoryRequirements req_color, req_depth;
         fn_vkGetImageMemoryRequirements(dev, color_img, &req_color);
@@ -1712,7 +1732,8 @@ int main(int argc, char **argv) {
         uint32_t mt_depth = find_mem_type(&mp, req_depth.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         if (mt_color == UINT32_MAX || mt_depth == UINT32_MAX) {
             fprintf(stderr, "Missing image memory type (color=%u depth=%u)\n", mt_color, mt_depth);
-            return 1;
+            gfx_rc = 1;
+            goto gfx_cleanup;
         }
         VkMemoryAllocateInfo mai_color = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -1724,11 +1745,10 @@ int main(int argc, char **argv) {
             .allocationSize = req_depth.size,
             .memoryTypeIndex = mt_depth,
         };
-        VkDeviceMemory color_mem = 0, depth_mem = 0;
-        VK_CHECK(fn_vkAllocateMemory(dev, &mai_color, NULL, &color_mem));
-        VK_CHECK(fn_vkAllocateMemory(dev, &mai_depth, NULL, &depth_mem));
-        VK_CHECK(fn_vkBindImageMemory(dev, color_img, color_mem, 0));
-        VK_CHECK(fn_vkBindImageMemory(dev, depth_img, depth_mem, 0));
+        GFX_CHECK(fn_vkAllocateMemory(dev, &mai_color, NULL, &color_mem));
+        GFX_CHECK(fn_vkAllocateMemory(dev, &mai_depth, NULL, &depth_mem));
+        GFX_CHECK(fn_vkBindImageMemory(dev, color_img, color_mem, 0));
+        GFX_CHECK(fn_vkBindImageMemory(dev, depth_img, depth_mem, 0));
 
         VkImageViewCreateInfo color_ivci = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -1744,9 +1764,8 @@ int main(int argc, char **argv) {
             .format = depth_fmt,
             .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1},
         };
-        VkImageView color_view = 0, depth_view = 0;
-        VK_CHECK(fn_vkCreateImageView(dev, &color_ivci, NULL, &color_view));
-        VK_CHECK(fn_vkCreateImageView(dev, &depth_ivci, NULL, &depth_view));
+        GFX_CHECK(fn_vkCreateImageView(dev, &color_ivci, NULL, &color_view));
+        GFX_CHECK(fn_vkCreateImageView(dev, &depth_ivci, NULL, &depth_view));
 
         // Vertex buffer: two integer-pixel-aligned overlapping quads (12 vertices total):
         //   Quad 1 (near green, z=0.25, drawn FIRST): pixels [8, 40) x [8, 40) -> 1024 px.
@@ -1783,9 +1802,8 @@ int main(int argc, char **argv) {
             .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         };
-        VkBuffer vtx_dev_buf = 0, gfx_host_buf = 0;
-        VK_CHECK(fn_vkCreateBuffer(dev, &bci_vtx_dev, NULL, &vtx_dev_buf));
-        VK_CHECK(fn_vkCreateBuffer(dev, &bci_gfx_host, NULL, &gfx_host_buf));
+        GFX_CHECK(fn_vkCreateBuffer(dev, &bci_vtx_dev, NULL, &vtx_dev_buf));
+        GFX_CHECK(fn_vkCreateBuffer(dev, &bci_gfx_host, NULL, &gfx_host_buf));
 
         VkMemoryRequirements req_vtx, req_gfx_host;
         fn_vkGetBufferMemoryRequirements(dev, vtx_dev_buf, &req_vtx);
@@ -1795,7 +1813,8 @@ int main(int argc, char **argv) {
                                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         if (mt_vtx == UINT32_MAX || mt_gfx_host == UINT32_MAX) {
             fprintf(stderr, "Missing gfx buffer memory type (vtx=%u host=%u)\n", mt_vtx, mt_gfx_host);
-            return 1;
+            gfx_rc = 1;
+            goto gfx_cleanup;
         }
         VkMemoryAllocateInfo mai_vtx = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -1807,14 +1826,14 @@ int main(int argc, char **argv) {
             .allocationSize = req_gfx_host.size,
             .memoryTypeIndex = mt_gfx_host,
         };
-        VkDeviceMemory vtx_mem = 0, gfx_host_mem = 0;
-        VK_CHECK(fn_vkAllocateMemory(dev, &mai_vtx, NULL, &vtx_mem));
-        VK_CHECK(fn_vkAllocateMemory(dev, &mai_gfx_host, NULL, &gfx_host_mem));
-        VK_CHECK(fn_vkBindBufferMemory(dev, vtx_dev_buf, vtx_mem, 0));
-        VK_CHECK(fn_vkBindBufferMemory(dev, gfx_host_buf, gfx_host_mem, 0));
+        GFX_CHECK(fn_vkAllocateMemory(dev, &mai_vtx, NULL, &vtx_mem));
+        GFX_CHECK(fn_vkAllocateMemory(dev, &mai_gfx_host, NULL, &gfx_host_mem));
+        GFX_CHECK(fn_vkBindBufferMemory(dev, vtx_dev_buf, vtx_mem, 0));
+        GFX_CHECK(fn_vkBindBufferMemory(dev, gfx_host_buf, gfx_host_mem, 0));
 
-        uint8_t *gfx_host_ptr = NULL;
-        VK_CHECK(fn_vkMapMemory(dev, gfx_host_mem, 0, img_bytes, 0, (void **)&gfx_host_ptr));
+        void *gfx_mapped = NULL;
+        GFX_CHECK(fn_vkMapMemory(dev, gfx_host_mem, 0, img_bytes, 0, &gfx_mapped));
+        gfx_host_ptr = (uint8_t *)gfx_mapped;
         memset(gfx_host_ptr, 0, (size_t)img_bytes);
         memcpy(gfx_host_ptr, kQuads, sizeof(kQuads));
 
@@ -1877,8 +1896,7 @@ int main(int argc, char **argv) {
             .dependencyCount = 2,
             .pDependencies = deps,
         };
-        VkRenderPass rpass = 0;
-        VK_CHECK(fn_vkCreateRenderPass(dev, &rpci, NULL, &rpass));
+        GFX_CHECK(fn_vkCreateRenderPass(dev, &rpci, NULL, &rpass));
 
         VkImageView fb_views[2] = {color_view, depth_view};
         VkFramebufferCreateInfo fbci = {
@@ -1890,8 +1908,7 @@ int main(int argc, char **argv) {
             .height = H,
             .layers = 1,
         };
-        VkFramebuffer fb = 0;
-        VK_CHECK(fn_vkCreateFramebuffer(dev, &fbci, NULL, &fb));
+        GFX_CHECK(fn_vkCreateFramebuffer(dev, &fbci, NULL, &fb));
 
         VkShaderModuleCreateInfo vs_ci = {
             .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -1903,15 +1920,13 @@ int main(int argc, char **argv) {
             .codeSize = sizeof(kFragSpv),
             .pCode = kFragSpv,
         };
-        VkShaderModule vs = 0, fs = 0;
-        VK_CHECK(fn_vkCreateShaderModule(dev, &vs_ci, NULL, &vs));
-        VK_CHECK(fn_vkCreateShaderModule(dev, &fs_ci, NULL, &fs));
+        GFX_CHECK(fn_vkCreateShaderModule(dev, &vs_ci, NULL, &vs));
+        GFX_CHECK(fn_vkCreateShaderModule(dev, &fs_ci, NULL, &fs));
 
         VkPipelineLayoutCreateInfo gfx_plci = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         };
-        VkPipelineLayout gfx_pl = 0;
-        VK_CHECK(fn_vkCreatePipelineLayout(dev, &gfx_plci, NULL, &gfx_pl));
+        GFX_CHECK(fn_vkCreatePipelineLayout(dev, &gfx_plci, NULL, &gfx_pl));
 
         VkPipelineShaderStageCreateInfo stages[2] = {
             {
@@ -1997,8 +2012,7 @@ int main(int argc, char **argv) {
             .subpass = 0,
             .basePipelineIndex = -1,
         };
-        VkPipeline gfx_pipe = 0;
-        VK_CHECK(fn_vkCreateGraphicsPipelines(dev, 0, 1, &gpci, NULL, &gfx_pipe));
+        GFX_CHECK(fn_vkCreateGraphicsPipelines(dev, 0, 1, &gpci, NULL, &gfx_pipe));
 
         VkCommandBufferAllocateInfo gfx_cbai = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -2007,10 +2021,10 @@ int main(int argc, char **argv) {
             .commandBufferCount = 1,
         };
         VkCommandBuffer cb_gfx = NULL;
-        VK_CHECK(fn_vkAllocateCommandBuffers(dev, &gfx_cbai, &cb_gfx));
-        VK_CHECK(fn_vkResetFences(dev, 1, &fence));
+        GFX_CHECK(fn_vkAllocateCommandBuffers(dev, &gfx_cbai, &cb_gfx));
+        GFX_CHECK(fn_vkResetFences(dev, 1, &fence));
 
-        VK_CHECK(fn_vkBeginCommandBuffer(cb_gfx, &cbbi));
+        GFX_CHECK(fn_vkBeginCommandBuffer(cb_gfx, &cbbi));
         VkBufferCopy vtx_copy = {.srcOffset = 0, .dstOffset = 0, .size = vtx_bytes};
         fn_vkCmdCopyBuffer(cb_gfx, gfx_host_buf, vtx_dev_buf, 1, &vtx_copy);
         VkMemoryBarrier bar_vtx = {
@@ -2056,86 +2070,127 @@ int main(int argc, char **argv) {
                                   gfx_host_buf, 1, &img_copy);
         fn_vkCmdPipelineBarrier(cb_gfx, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                                 0, 1, &bar_host_read, 0, NULL, 0, NULL);
-        VK_CHECK(fn_vkEndCommandBuffer(cb_gfx));
+        GFX_CHECK(fn_vkEndCommandBuffer(cb_gfx));
 
         VkSubmitInfo si2 = {
             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
             .commandBufferCount = 1,
             .pCommandBuffers = &cb_gfx,
         };
-        VK_CHECK(fn_vkQueueSubmit(queue, 1, &si2, fence));
-        VK_CHECK(fn_vkWaitForFences(dev, 1, &fence, 1, 5000000000ULL));
-        VK_CHECK(fn_vkQueueWaitIdle(queue));
+        GFX_CHECK(fn_vkQueueSubmit(queue, 1, &si2, fence));
+        gfx_submitted = true;
+        VkResult wait_r = fn_vkWaitForFences(dev, 1, &fence, 1, 5000000000ULL);
+        if (wait_r != VK_SUCCESS) {
+            fprintf(stderr, "FAIL fn_vkWaitForFences(gfx) -> %d%s\n", wait_r,
+                    wait_r == VK_TIMEOUT ? " (timeout)" : "");
+            gfx_rc = 1;
+            goto gfx_cleanup;
+        }
+        GFX_CHECK(fn_vkQueueWaitIdle(queue));
+        gfx_completed = true;
 
         const uint8_t want_bg[4] = {16, 32, 48, 255};
         const uint8_t want_green[4] = {0, 255, 0, 255};
         const uint8_t want_red[4] = {255, 0, 0, 255};
-        uint32_t bg_cnt = 0, green_cnt = 0, red_cnt = 0, other_cnt = 0;
+        const uint32_t kWantFnv1a = 0x49850bc5u;
+        uint32_t bg_cnt = 0, green_cnt = 0, red_cnt = 0, other_cnt = 0, pos_bad = 0;
         uint32_t fnv1a = 2166136261u;
-        for (uint32_t i = 0; i < W * H; i++) {
-            const uint8_t *px = gfx_host_ptr + (size_t)i * 4u;
-            for (uint32_t c = 0; c < 4u; c++) {
-                fnv1a ^= px[c];
-                fnv1a *= 16777619u;
+        for (uint32_t y = 0; y < H; y++) {
+            for (uint32_t x = 0; x < W; x++) {
+                const uint8_t *px = gfx_host_ptr + ((size_t)y * W + x) * 4u;
+                for (uint32_t c = 0; c < 4u; c++) {
+                    fnv1a ^= px[c];
+                    fnv1a *= 16777619u;
+                }
+                if (memcmp(px, want_bg, 4) == 0) bg_cnt++;
+                else if (memcmp(px, want_green, 4) == 0) green_cnt++;
+                else if (memcmp(px, want_red, 4) == 0) red_cnt++;
+                else other_cnt++;
+
+                bool in_green = (x >= 8u && x < 40u && y >= 8u && y < 40u);
+                bool in_red = (!in_green && x >= 24u && x < 56u && y >= 24u && y < 56u);
+                const uint8_t *want = in_green ? want_green : (in_red ? want_red : want_bg);
+                if (memcmp(px, want, 4) != 0) {
+                    if (pos_bad < 4u) {
+                        fprintf(stderr, "GFX pixel (%u,%u)=(%u,%u,%u,%u) want=(%u,%u,%u,%u)\n",
+                                x, y, px[0], px[1], px[2], px[3],
+                                want[0], want[1], want[2], want[3]);
+                    }
+                    pos_bad++;
+                }
             }
-            if (memcmp(px, want_bg, 4) == 0) bg_cnt++;
-            else if (memcmp(px, want_green, 4) == 0) green_cnt++;
-            else if (memcmp(px, want_red, 4) == 0) red_cnt++;
-            else other_cnt++;
         }
         const uint8_t *p_bg = gfx_host_ptr + ((size_t)2u * W + 2u) * 4u;
         const uint8_t *p_grn = gfx_host_ptr + ((size_t)12u * W + 12u) * 4u;
         const uint8_t *p_z = gfx_host_ptr + ((size_t)32u * W + 32u) * 4u;
         const uint8_t *p_red = gfx_host_ptr + ((size_t)48u * W + 48u) * 4u;
         if (bg_cnt != 2304u || green_cnt != 1024u || red_cnt != 768u || other_cnt != 0u ||
+            pos_bad != 0u || fnv1a != kWantFnv1a ||
             memcmp(p_bg, want_bg, 4) != 0 || memcmp(p_grn, want_green, 4) != 0 ||
             memcmp(p_z, want_green, 4) != 0 || memcmp(p_red, want_red, 4) != 0) {
             fprintf(stderr,
-                    "VK_GRAPHICS_FAIL bg=%u green=%u red=%u other=%u "
+                    "VK_GRAPHICS_FAIL bg=%u green=%u red=%u other=%u pos_bad=%u fnv1a=0x%08x want_fnv1a=0x%08x "
                     "p_bg=(%u,%u,%u,%u) p_grn=(%u,%u,%u,%u) p_z=(%u,%u,%u,%u) p_red=(%u,%u,%u,%u)\n",
-                    bg_cnt, green_cnt, red_cnt, other_cnt,
+                    bg_cnt, green_cnt, red_cnt, other_cnt, pos_bad, fnv1a, kWantFnv1a,
                     p_bg[0], p_bg[1], p_bg[2], p_bg[3],
                     p_grn[0], p_grn[1], p_grn[2], p_grn[3],
                     p_z[0], p_z[1], p_z[2], p_z[3],
                     p_red[0], p_red[1], p_red[2], p_red[3]);
-            return 1;
+            gfx_rc = 1;
+            goto gfx_cleanup;
         }
         printf("VK_GRAPHICS_OK extent=%ux%u depth_fmt=%u bg=%u green=%u red=%u fnv1a=0x%08x\n",
                W, H, depth_fmt, bg_cnt, green_cnt, red_cnt, fnv1a);
 
-        fn_vkUnmapMemory(dev, gfx_host_mem);
-        fn_vkDestroyPipeline(dev, gfx_pipe, NULL);
-        fn_vkDestroyPipelineLayout(dev, gfx_pl, NULL);
-        fn_vkDestroyShaderModule(dev, fs, NULL);
-        fn_vkDestroyShaderModule(dev, vs, NULL);
-        fn_vkDestroyFramebuffer(dev, fb, NULL);
-        fn_vkDestroyRenderPass(dev, rpass, NULL);
-        fn_vkDestroyBuffer(dev, gfx_host_buf, NULL);
-        fn_vkDestroyBuffer(dev, vtx_dev_buf, NULL);
-        fn_vkFreeMemory(dev, gfx_host_mem, NULL);
-        fn_vkFreeMemory(dev, vtx_mem, NULL);
-        fn_vkDestroyImageView(dev, depth_view, NULL);
-        fn_vkDestroyImageView(dev, color_view, NULL);
-        fn_vkDestroyImage(dev, depth_img, NULL);
-        fn_vkDestroyImage(dev, color_img, NULL);
-        fn_vkFreeMemory(dev, depth_mem, NULL);
-        fn_vkFreeMemory(dev, color_mem, NULL);
+gfx_cleanup:
+#undef GFX_CHECK
+#undef GFX_LOAD
+        if (gfx_submitted && !gfx_completed) {
+            VkResult drain_r = fn_vkQueueWaitIdle(queue);
+            if (drain_r != VK_SUCCESS && drain_r != VK_ERROR_DEVICE_LOST) {
+                fprintf(stderr, "WARN: gfx queue did not drain (rc=%d); skipping destroy of in-flight handles\n",
+                        drain_r);
+                gfx_can_destroy = false;
+            }
+        }
+        if (gfx_host_ptr) fn_vkUnmapMemory(dev, gfx_host_mem);
+        if (gfx_can_destroy) {
+            if (gfx_pipe) fn_vkDestroyPipeline(dev, gfx_pipe, NULL);
+            if (gfx_pl) fn_vkDestroyPipelineLayout(dev, gfx_pl, NULL);
+            if (fs) fn_vkDestroyShaderModule(dev, fs, NULL);
+            if (vs) fn_vkDestroyShaderModule(dev, vs, NULL);
+            if (fb) fn_vkDestroyFramebuffer(dev, fb, NULL);
+            if (rpass) fn_vkDestroyRenderPass(dev, rpass, NULL);
+            if (gfx_host_buf) fn_vkDestroyBuffer(dev, gfx_host_buf, NULL);
+            if (vtx_dev_buf) fn_vkDestroyBuffer(dev, vtx_dev_buf, NULL);
+            if (gfx_host_mem) fn_vkFreeMemory(dev, gfx_host_mem, NULL);
+            if (vtx_mem) fn_vkFreeMemory(dev, vtx_mem, NULL);
+            if (depth_view) fn_vkDestroyImageView(dev, depth_view, NULL);
+            if (color_view) fn_vkDestroyImageView(dev, color_view, NULL);
+            if (depth_img) fn_vkDestroyImage(dev, depth_img, NULL);
+            if (color_img) fn_vkDestroyImage(dev, color_img, NULL);
+            if (depth_mem) fn_vkFreeMemory(dev, depth_mem, NULL);
+            if (color_mem) fn_vkFreeMemory(dev, color_mem, NULL);
+        }
     }
 
     fn_vkUnmapMemory(dev, host_mem);
-    fn_vkDestroyDescriptorPool(dev, dpool, NULL);
-    fn_vkDestroyPipeline(dev, pipe, NULL);
-    fn_vkDestroyPipelineLayout(dev, pl, NULL);
-    fn_vkDestroyDescriptorSetLayout(dev, dsl, NULL);
-    fn_vkDestroyShaderModule(dev, shader, NULL);
-    fn_vkDestroyFence(dev, fence, NULL);
-    fn_vkDestroyCommandPool(dev, pool, NULL);
-    fn_vkDestroyBuffer(dev, host_buf, NULL);
-    fn_vkDestroyBuffer(dev, dev_buf, NULL);
-    fn_vkFreeMemory(dev, host_mem, NULL);
-    fn_vkFreeMemory(dev, dev_mem, NULL);
-    fn_vkDestroyDevice(dev, NULL);
-    fn_vkDestroyInstance(inst, NULL);
+    if (gfx_can_destroy) {
+        fn_vkDestroyDescriptorPool(dev, dpool, NULL);
+        fn_vkDestroyPipeline(dev, pipe, NULL);
+        fn_vkDestroyPipelineLayout(dev, pl, NULL);
+        fn_vkDestroyDescriptorSetLayout(dev, dsl, NULL);
+        fn_vkDestroyShaderModule(dev, shader, NULL);
+        fn_vkDestroyFence(dev, fence, NULL);
+        fn_vkDestroyCommandPool(dev, pool, NULL);
+        fn_vkDestroyBuffer(dev, host_buf, NULL);
+        fn_vkDestroyBuffer(dev, dev_buf, NULL);
+        fn_vkFreeMemory(dev, host_mem, NULL);
+        fn_vkFreeMemory(dev, dev_mem, NULL);
+        fn_vkDestroyDevice(dev, NULL);
+        fn_vkDestroyInstance(inst, NULL);
+    }
+    if (gfx_rc != 0) return 1;
     printf("VK_SMOKE_PASS\n");
     return 0;
 }
