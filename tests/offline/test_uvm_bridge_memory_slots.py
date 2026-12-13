@@ -163,7 +163,16 @@ static int bridge_handle_map_get(const void *map, size_t count, u64 handle)
     assert(map && count && handle);
     return 0;
 }
-static void bridge_gpu_set_bar0(int index, u64 bar0) { assert(index == 0 && bar0); }
+static bool bridge_gpu_snapshot_gen(int index, u64 *gen_out)
+{
+    assert(index == 0 && gen_out);
+    *gen_out = 1;
+    return true;
+}
+static void bridge_gpu_set_bar0(int index, u64 bar0, u64 expected_gen)
+{
+    assert(index == 0 && bar0 && expected_gen == 1);
+}
 
 static u32 nv_rs_uvm_iface_channel_allocate(u64 tsg, const UvmGpuChannelAllocParams *params,
                                            u64 userd_phys, u64 gpfifo_phys, u64 gpfifo_bytes,
@@ -422,11 +431,14 @@ int main(void)
             r"#define NV_RS_BRIDGE_MAX_DEVS[^\n]+",
             r"struct nv_rs_bridge_gpu \{.*?static struct nv_rs_bridge_gpu g_bridge_gpus\[MAX_BRIDGE_GPUS\];",
             r"static int bridge_gpu_find_locked\(.*?\n\}",
+            r"static bool bridge_any_bar0_locked\(.*?\n\}",
+            r"static bool bridge_gpu_snapshot_gen\(.*?\n\}",
             r"static void bridge_gpu_set_bar0\(.*?\n\}",
             r"static void bridge_pbdma_sync_after_clear\(.*?\n\}",
             r"static void bridge_gpu_deactivate_cb\(.*?\n\}",
             r"static inline u64 h2u\([^\n]+",
             r"NV_STATUS nvUvmInterfaceRegisterGpu\(.*?\n\}",
+            r"void nvUvmInterfaceUnregisterGpu\(.*?\n\}",
             r"NV_STATUS nvUvmInterfaceGetEccInfo\(.*?\n\}",
             r"NV_STATUS nvUvmInterfaceInitFaultInfo\(.*?\n\}",
         )
@@ -491,7 +503,7 @@ typedef struct {
 #define atomic_set(p, v)        (*(p) = (v))
 #define atomic_xchg(p, v)       ({ int _old = *(p); *(p) = (v); _old; })
 #define schedule_delayed_work(w, d) do { (void)(w); (void)(d); sched_work_calls++; } while (0)
-#define cancel_delayed_work_sync(w) do { (void)(w); cancel_work_calls++; } while (0)
+#define cancel_delayed_work_sync(w) do { (void)(w); cancel_work_calls++; if (on_cancel_hook) { void (*_h)(void) = on_cancel_hook; on_cancel_hook = NULL; _h(); } } while (0)
 #define flush_delayed_work(w)       do { (void)(w); flush_work_calls++; } while (0)
 #define pr_warn_once(...)       do { warn_calls++; } while (0)
 #define UVM_TRACE(...)          ((void)0)
@@ -499,6 +511,9 @@ typedef struct {
 static int g_bridge_lock, g_pbdma_poll_active, g_pbdma_work;
 static unsigned warn_calls, unreg_calls, dma_mask_calls, destroy_fault_calls;
 static unsigned sched_work_calls, cancel_work_calls, flush_work_calls;
+static void (*on_cancel_hook)(void);
+static int hook_gpu_idx;
+static u64 hook_bar0_vaddr, hook_bar0_gen;
 static struct pci_dev *mock_pci_dev;
 static NvU64 mock_dma_limit;
 static UvmGpuEccInfo mock_ecc;
@@ -557,14 +572,22 @@ static u32 nv_rs_uvm_iface_destroy_fault_info(u64 dev)
 }
 """
         main = r"""
+static void publish_other_gpu_during_cancel(void)
+{
+    bridge_gpu_set_bar0(hook_gpu_idx, hook_bar0_vaddr, hook_bar0_gen);
+}
+
 int main(void)
 {
     NvProcessorUuid uuid = { { 0x34 } };
+    NvProcessorUuid uuid_b = { { 0x35 } };
     UvmGpuPlatformInfo plat;
     struct pci_dev fake_pdev = { { 1 } };
     static u8 fake_bar0[0x101000];
+    static u8 fake_bar0_b[0x101000];
     static u8 fake_ring[4096];
     NvBool ecc_flag = 0;
+    u64 gen0 = 0, gen_b = 0;
 
     /* 1. NULL pci_dev must be rejected, rolled back, and never added to g_bridge_gpus. */
     mock_pci_dev = NULL;
@@ -610,18 +633,43 @@ int main(void)
     assert(fi.replayable.bufferAddress == fake_ring);
     assert(g_bridge_gpus[0].bar0_vaddr == mock_bar0 && sched_work_calls == 1);
 
-    /* 4. Runtime deactivation clears cached BAR0, stops polling, and blocks stale re-arm. */
+    /* 4. Runtime deactivation clears cached BAR0, bumps bar0_gen, stops polling,
+     * and blocks stale pre-deactivation publication while permitting post-resume re-arm. */
+    assert(bridge_gpu_snapshot_gen(0, &gen0));
     bridge_gpu_deactivate_cb(uuid.uuid);
-    assert(g_bridge_gpus[0].bar0_vaddr == 0 && g_bridge_gpus[0].deactivated);
+    assert(g_bridge_gpus[0].bar0_vaddr == 0 && g_bridge_gpus[0].bar0_gen == gen0 + 1);
     assert(cancel_work_calls == 1 && flush_work_calls == 0 && g_pbdma_poll_active == 0);
-    bridge_gpu_set_bar0(0, mock_bar0);
+    bridge_gpu_set_bar0(0, mock_bar0, gen0);
     assert(g_bridge_gpus[0].bar0_vaddr == 0 && sched_work_calls == 1);
 
-    /* Re-registering after re-probe clears deactivated and allows BAR0 polling again. */
-    assert(nvUvmInterfaceRegisterGpu(&uuid, &plat) == NV_OK);
-    assert(!g_bridge_gpus[0].deactivated);
-    bridge_gpu_set_bar0(0, mock_bar0);
-    assert(g_bridge_gpus[0].bar0_vaddr == mock_bar0 && sched_work_calls == 2);
+    /* Calling deactivation again after BAR0 is already zero (e.g. concurrent unregister)
+     * must still drain the poller before returning. */
+    bridge_gpu_deactivate_cb(uuid.uuid);
+    assert(cancel_work_calls == 2 && g_pbdma_poll_active == 0);
+
+    /* Post-resume InitFaultInfo snapshots the updated generation and restarts polling
+     * without requiring nvUvmInterfaceRegisterGpu to be called again. */
+    assert(nvUvmInterfaceInitFaultInfo((void *)1, &fi) == NV_OK);
+    assert(g_bridge_gpus[0].bar0_vaddr == mock_bar0 && sched_work_calls == 2 && g_pbdma_poll_active == 1);
+
+    /* 5. Concurrent BAR0 publication by GPU B while GPU A cancels polling must leave
+     * polling active and rescheduled for GPU B. */
+    assert(nvUvmInterfaceRegisterGpu(&uuid_b, &plat) == NV_OK);
+    assert(g_bridge_gpus[1].registered && bridge_gpu_snapshot_gen(1, &gen_b));
+    hook_gpu_idx = 1;
+    hook_bar0_vaddr = (u64)(uintptr_t)fake_bar0_b;
+    hook_bar0_gen = gen_b;
+    on_cancel_hook = publish_other_gpu_during_cancel;
+    unsigned sched_before = sched_work_calls;
+    bridge_gpu_deactivate_cb(uuid.uuid);
+    assert(on_cancel_hook == NULL);
+    assert(g_bridge_gpus[0].bar0_vaddr == 0);
+    assert(g_bridge_gpus[1].bar0_vaddr == hook_bar0_vaddr);
+    assert(g_pbdma_poll_active == 1 && sched_work_calls == sched_before + 2);
+
+    /* Unregistering GPU B drains cleanly with no live GPUs left. */
+    nvUvmInterfaceUnregisterGpu(&uuid_b);
+    assert(!g_bridge_gpus[1].registered && g_pbdma_poll_active == 0);
     return 0;
 }
 """

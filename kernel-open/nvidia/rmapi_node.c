@@ -96,6 +96,9 @@ extern size_t nv_rs_rmapi_state_align(void);
 extern int nv_rs_rmapi_init(void *node);
 extern int nv_rs_rmapi_gpu_add(void *node, const struct nv_rs_rmapi_gpu *gpu);
 extern int nv_rs_rmapi_gpu_remove(void *node, u32 domain, u8 bus, u8 slot);
+#ifndef NV_RS_PCI_TEST_EDU
+extern void nv_rs_uvm_iface_remove_gpu(u32 gpu_id);
+#endif
 extern int nv_rs_rmapi_gpu_minor(void *node, u32 domain, u8 bus, u8 slot);
 extern int nv_rs_rmapi_gpu_uuid(void *node, u32 gpu_id, u8 *out_uuid);
 extern int nv_rs_rmapi_prepare(void *node, u64 owner, u64 file_owner, bool admin, bool control_node,
@@ -10719,6 +10722,10 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
             dev_warn(dev, "runtime worker teardown reported error during remove (%d)\n",
                      stop_err);
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_uvm_iface_remove_gpu((((u32)domain & 0xffffU) << 16) |
+                               ((u32)bus << 8) | (u32)slot);
+#endif
     if (dev) {
 #ifndef NV_RS_PCI_TEST_EDU
         if (!pdev)

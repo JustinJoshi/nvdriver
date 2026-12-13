@@ -2933,12 +2933,14 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
         }
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id != u32::MAX {
-            // Invalidate the UVM registry entry while holding nv_rs_rm_api_lock BEFORE releasing
+            // Suspend the UVM registry entry while holding nv_rs_rm_api_lock BEFORE releasing
             // it and freeing the fault ring / BAR0, then synchronously drain the UVM bridge's
-            // BAR0 poller once no RM locks are held.
+            // BAR0 poller once no RM locks are held. Permanent PCI removal separately retires
+            // the slot via `nv_rs_uvm_iface_remove_gpu`, while PM suspend keeps handles
+            // resolvable across resume.
             let mut deactivated_uuids = [[0u8; 16]; 4];
             let deactivated_count =
-                crate::uvm_interface_ffi::deactivate_live_gpu(gpu_id, &mut deactivated_uuids);
+                crate::uvm_interface_ffi::suspend_live_gpu(gpu_id, &mut deactivated_uuids);
             nv_rs_rm_api_unlock();
             crate::uvm_interface_ffi::notify_bridge_gpu_deactivated(
                 &deactivated_uuids[..deactivated_count],

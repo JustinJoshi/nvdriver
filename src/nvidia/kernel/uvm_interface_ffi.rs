@@ -829,14 +829,37 @@ pub(crate) unsafe fn register_live_gpu(
     }
 }
 
-/// Invalidates the RM↔UVM registration for `gpu_id` on runtime deactivation / PCI removal,
-/// clearing live `pci_dev`/`bar0`/`fault_ring` pointers and returning deactivated UUIDs.
+/// Marks the RM↔UVM registration for `gpu_id` suspended on runtime park / PM suspend,
+/// clearing live `pci_dev`/`bar0`/`fault_ring` pointers while keeping existing UVM device
+/// handles and PMA allocations resolvable in place once the GPU resumes.
 ///
 /// # Safety
 /// Must be called while `nv_rs_rm_api_lock` is already held.
 #[inline(never)]
-pub(crate) unsafe fn deactivate_live_gpu(gpu_id: u32, out_uuids: &mut [[u8; 16]]) -> usize {
-    unsafe { iface_mut().deactivate_probed_gpu_into(gpu_id, out_uuids) }
+pub(crate) unsafe fn suspend_live_gpu(gpu_id: u32, out_uuids: &mut [[u8; 16]]) -> usize {
+    unsafe { iface_mut().suspend_probed_gpu_into(gpu_id, out_uuids) }
+}
+
+/// Permanently retires the RM↔UVM registration for `gpu_id` on PCI removal (whether live or
+/// already suspended), clears live `pci_dev`/`bar0`/`fault_ring` pointers, and notifies
+/// `nvidia_rs_uvm_bridge` to clear cached BAR0 pointers and drain its PBDMA poller.
+///
+/// # Safety
+/// Caller must hold neither `nv_rs_rm_api_lock` nor `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_remove_gpu(gpu_id: u32) {
+    let mut deactivated_uuids = [[0u8; 16]; 4];
+    let count = {
+        let _guard = unsafe { LockGuard::acquire() };
+        unsafe { iface_mut().deactivate_probed_gpu_into(gpu_id, &mut deactivated_uuids) }
+    };
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        notify_bridge_gpu_deactivated(&deactivated_uuids[..count]);
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = count;
 }
 
 /// Registers (or clears with `0`) the bridge's synchronous GPU deactivation callback.

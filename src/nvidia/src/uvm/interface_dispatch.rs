@@ -679,6 +679,7 @@ struct RegisteredGpu {
     in_use: bool,
     desc: UvmGpuDescriptor,
     refcount: u32,
+    suspended: bool,
     removed: bool,
     pma_floor: u64,
     pma_next_phys: u64,
@@ -689,6 +690,7 @@ impl RegisteredGpu {
         in_use: false,
         desc: UvmGpuDescriptor::EMPTY,
         refcount: 0,
+        suspended: false,
         removed: false,
         pma_floor: 0,
         pma_next_phys: 0,
@@ -1135,12 +1137,18 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     /// Registers a probed GPU in the RM table so UVM can discover it by UUID, writing the
     /// descriptor in place so kernel staticlib builds emit no `memcpy`/`memset`.
     ///
-    /// If a previous instance of the same UUID is still draining (`removed == true`), a fresh
-    /// slot is allocated so the draining holders retain their isolated refcount and PMA ranges.
+    /// If the same UUID was suspended (parked across system/runtime PM suspend without PCI
+    /// removal), its existing slot is reactivated in place so UVM device handles, VA spaces,
+    /// refcounts, and PMA ranges held across suspend stay valid after resume.
+    ///
+    /// If a previous instance of the same UUID is permanently removed (`removed == true`) and
+    /// still draining, a fresh slot is allocated so the draining holders retain their isolated
+    /// refcount and PMA ranges.
     pub fn add_probed_gpu_ref(&mut self, desc: &UvmGpuDescriptor) -> Result<usize, NvStatus> {
-        if let Some(idx) = self.find_active_gpu_index(&desc.uuid) {
+        if let Some(idx) = self.find_reactivable_gpu_index(&desc.uuid) {
             let slot = &mut self.gpus[idx];
             slot.desc.copy_from(desc);
+            slot.suspended = false;
             return Ok(idx);
         }
         let pma_floor = self.pma_floor;
@@ -1149,6 +1157,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                 slot.in_use = true;
                 slot.desc.copy_from(desc);
                 slot.refcount = 0;
+                slot.suspended = false;
                 slot.removed = false;
                 slot.pma_floor = pma_floor;
                 slot.pma_next_phys = pma_floor;
@@ -1165,12 +1174,13 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
 
     fn maybe_reclaim_removed_gpu(&mut self, idx: usize) {
         if self.gpus[idx].in_use
-            && self.gpus[idx].removed
+            && (self.gpus[idx].removed || self.gpus[idx].suspended)
             && self.gpus[idx].refcount == 0
             && !self.devices.iter().flatten().any(|d| d.gpu_index == idx)
         {
             self.pma.clear_gpu(idx);
             self.gpus[idx].in_use = false;
+            self.gpus[idx].suspended = false;
             self.gpus[idx].removed = false;
             self.gpus[idx].desc.pci_dev_cookie = 0;
             self.gpus[idx].desc.bar0_vaddr = 0;
@@ -1180,24 +1190,30 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         }
     }
 
-    /// Marks any active probed GPU entry for `gpu_id` inactive on runtime teardown / PCI removal,
-    /// clearing live PCI/BAR0/fault-ring pointers so a subsequent `register_gpu` or device query
-    /// can never hand out a freed `struct pci_dev *` or unmapped BAR0 virtual address.
-    ///
-    /// Copies the deactivated UUIDs into `out_uuids` and returns how many were recorded.
-    pub fn deactivate_probed_gpu_into(&mut self, gpu_id: u32, out_uuids: &mut [[u8; 16]]) -> usize {
+    fn deactivate_probed_gpu_common(
+        &mut self,
+        gpu_id: u32,
+        permanent: bool,
+        out_uuids: &mut [[u8; 16]],
+    ) -> usize {
         let mut count = 0usize;
         for idx in 0..MAX_UVM_GPUS {
             if self.gpus[idx].in_use
                 && !self.gpus[idx].removed
                 && self.gpus[idx].desc.gpu_id == gpu_id
+                && (permanent || !self.gpus[idx].suspended)
             {
                 if count < out_uuids.len() {
                     crate::le::idx::copy(&mut out_uuids[count], &self.gpus[idx].desc.uuid);
                     count += 1;
                 }
                 let slot = &mut self.gpus[idx];
-                slot.removed = true;
+                if permanent {
+                    slot.removed = true;
+                    slot.suspended = false;
+                } else {
+                    slot.suspended = true;
+                }
                 slot.desc.pci_dev_cookie = 0;
                 slot.desc.bar0_vaddr = 0;
                 slot.desc.fault_ring_cpu = 0;
@@ -1208,12 +1224,37 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         count
     }
 
-    /// Marks any active probed GPU entry for `gpu_id` inactive on runtime teardown / PCI removal.
+    /// Marks any active probed GPU entry for `gpu_id` suspended on runtime park / PM suspend,
+    /// clearing live PCI/BAR0/fault-ring pointers while preserving existing UVM handles and PMA
+    /// allocations so they reactivate in place on resume.
+    pub fn suspend_probed_gpu_into(&mut self, gpu_id: u32, out_uuids: &mut [[u8; 16]]) -> usize {
+        self.deactivate_probed_gpu_common(gpu_id, false, out_uuids)
+    }
+
+    /// Marks any non-removed probed GPU entry for `gpu_id` permanently removed on PCI removal,
+    /// clearing live PCI/BAR0/fault-ring pointers so a subsequent `register_gpu` or device query
+    /// can never hand out a freed `struct pci_dev *` or unmapped BAR0 virtual address.
+    ///
+    /// Copies the deactivated UUIDs into `out_uuids` and returns how many were recorded.
+    pub fn deactivate_probed_gpu_into(&mut self, gpu_id: u32, out_uuids: &mut [[u8; 16]]) -> usize {
+        self.deactivate_probed_gpu_common(gpu_id, true, out_uuids)
+    }
+
+    /// Marks any active probed GPU entry for `gpu_id` permanently removed on PCI removal.
     pub fn deactivate_probed_gpu(&mut self, gpu_id: u32) {
         let _ = self.deactivate_probed_gpu_into(gpu_id, &mut []);
     }
 
     fn find_active_gpu_index(&self, uuid: &[u8; 16]) -> Option<usize> {
+        for (idx, slot) in self.gpus.iter().enumerate() {
+            if slot.in_use && !slot.removed && !slot.suspended && &slot.desc.uuid == uuid {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn find_reactivable_gpu_index(&self, uuid: &[u8; 16]) -> Option<usize> {
         for (idx, slot) in self.gpus.iter().enumerate() {
             if slot.in_use && !slot.removed && &slot.desc.uuid == uuid {
                 return Some(idx);
@@ -1478,7 +1519,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
 
     fn device_registered_gpu(&self, device: u64) -> Result<&RegisteredGpu, NvStatus> {
         let slot = self.device_registered_gpu_any(device)?;
-        if slot.removed {
+        if slot.removed || slot.suspended {
             return Err(NV_ERR_GPU_UUID_NOT_FOUND);
         }
         Ok(slot)
@@ -2724,7 +2765,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     pub fn gpu_uuid_by_id(&self, gpu_id: u32) -> Option<[u8; 16]> {
         self.gpus
             .iter()
-            .filter(|g| g.in_use && !g.removed)
+            .filter(|g| g.in_use && !g.removed && !g.suspended)
             .find(|g| g.desc.gpu_id == gpu_id)
             .map(|g| g.desc.uuid)
     }
@@ -3575,7 +3616,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         let Some(gpu) = self.gpu(gpu_index) else {
             return NV_ERR_GPU_UUID_NOT_FOUND;
         };
-        if gpu.removed {
+        if gpu.removed || gpu.suspended {
             return NV_ERR_GPU_UUID_NOT_FOUND;
         }
         if !page_size.is_power_of_two() || out_pages.is_empty() {
@@ -6109,5 +6150,76 @@ mod tests {
             NvStatus::OK
         );
         assert_eq!(pages_b, pages);
+    }
+
+    #[test]
+    fn suspend_probed_gpu_preserves_handles_and_pma_across_resume() {
+        const GIB: u64 = 1 << 30;
+        const PAGE_2M: u64 = 2 << 20;
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x77; 16];
+        let mut desc = UvmGpuDescriptor::for_live_chip(
+            uuid,
+            b"NVIDIA GeForce GTX 1080 Ti",
+            0x1320_00a1,
+            11 * GIB,
+            false,
+            Some((6, 6, 28, 5)),
+        );
+        desc.gpu_id = 0x0000_0600;
+        desc.pci_dev_cookie = 0xffff_8880_0100_0000;
+        desc.bar0_vaddr = 0xffff_c900_0500_0000;
+        let slot_before = reg.add_probed_gpu(desc).unwrap();
+        assert_eq!(
+            reg.register_gpu(&uuid).unwrap().pci_dev_cookie,
+            0xffff_8880_0100_0000
+        );
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &uuid).unwrap();
+        let mut pages = [0u64; 2];
+        assert_eq!(reg.pma_alloc_pages(dev, PAGE_2M, &mut pages), NvStatus::OK);
+        assert_eq!(reg.pma.live_pages, 2);
+
+        // Runtime / PM suspend clears BAR0/PCI pointers and pauses live queries without
+        // permanently retiring the slot.
+        let mut out_uuids = [[0u8; 16]; 4];
+        assert_eq!(reg.suspend_probed_gpu_into(0x0000_0600, &mut out_uuids), 1);
+        assert_eq!(out_uuids[0], uuid);
+        assert_eq!(reg.query_caps(dev), Err(NV_ERR_GPU_UUID_NOT_FOUND));
+        assert_eq!(reg.register_gpu(&uuid), Err(NV_ERR_GPU_UUID_NOT_FOUND));
+        assert_eq!(reg.device_uuid(dev), Some(uuid));
+        assert_eq!(reg.pma.live_pages, 2);
+
+        // Resume reactivates the exact same slot in place so existing UVM device handles,
+        // refcount, and PMA allocations remain valid without reopening.
+        let mut resumed = desc;
+        resumed.bar0_vaddr = 0xffff_c900_0600_0000;
+        let slot_after = reg.add_probed_gpu(resumed).unwrap();
+        assert_eq!(slot_after, slot_before);
+        assert_eq!(reg.gpu_refcount(&uuid), 1);
+        assert!(reg.query_caps(dev).is_ok());
+        assert!(reg.address_space_create(dev, 0, 1 << 40, false).is_ok());
+        let mut more_pages = [0u64; 1];
+        assert_eq!(
+            reg.pma_alloc_pages(dev, PAGE_2M, &mut more_pages),
+            NvStatus::OK
+        );
+        assert_ne!(more_pages[0], pages[0]);
+        assert_ne!(more_pages[0], pages[1]);
+
+        // Permanent PCI removal while already suspended transitions the slot to removed so
+        // a later re-probe isolates draining holders in a fresh slot.
+        assert_eq!(reg.suspend_probed_gpu_into(0x0000_0600, &mut out_uuids), 1);
+        assert_eq!(
+            reg.deactivate_probed_gpu_into(0x0000_0600, &mut out_uuids),
+            1
+        );
+        let reprobe_slot = reg.add_probed_gpu(resumed).unwrap();
+        assert_ne!(reprobe_slot, slot_before);
+        assert_eq!(reg.query_caps(dev), Err(NV_ERR_GPU_UUID_NOT_FOUND));
+
+        reg.device_destroy(dev);
+        reg.unregister_gpu(&uuid);
+        assert_eq!(reg.pma.live_pages, 0);
     }
 }
