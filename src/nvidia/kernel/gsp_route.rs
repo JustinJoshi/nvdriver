@@ -7660,11 +7660,14 @@ fn post_map_memory_dma(
 /// now. The caller has stopped the channels of the space and holds both backings. After false some of them may still
 /// point to the other backing, or to nothing.
 #[inline(never)]
-pub(crate) fn rewrite_dma_maps(node: &Node, gpu: u32, client: u32, handle: u32) -> bool {
+pub(crate) fn rewrite_dma_maps(node: &mut Node, gpu: u32, client: u32, handle: u32) -> bool {
     let (Some(g), Some(mem)) = (ga10x::get(gpu), node.classes.memory.find(client, handle)) else {
         return false;
     };
-    node.classes.dma_maps_of(&mem).all(|rec| {
+    // Mapping can latch compression but leaves the DMA records in place.
+    let mut index = 0;
+    while let Some(rec) = node.classes.dma_maps_of(&mem).nth(index).copied() {
+        index += 1;
         let Some(made) = rec.made else {
             return false;
         };
@@ -7691,8 +7694,11 @@ pub(crate) fn rewrite_dma_maps(node: &Node, gpu: u32, client: u32, handle: u32) 
             space: 0,
             access_ro,
         };
-        matches!(map_dma_ga10x(node, g, &map, handle, made.flags, 0), Ok(true))
-    })
+        if !matches!(map_dma_ga10x(node, g, &map, handle, made.flags, 0), Ok(true)) {
+            return false;
+        }
+    }
+    true
 }
 
 struct Ga10xDmaUnmap {

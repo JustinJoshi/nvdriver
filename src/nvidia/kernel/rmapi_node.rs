@@ -18284,7 +18284,8 @@ pub(crate) unsafe fn undo_mapped(moved: &nv_rs_core::rmapi::gpu::MappedMove, pin
 pub(crate) unsafe fn rewrite_rm_mapped(moved: &nv_rs_core::rmapi::gpu::MappedMove, pins: &MappedPins) -> (bool, bool) {
     let source = &moved.source;
     let rewrite = || {
-        let node = unsafe { RMAPI_NODE_PTR.as_ref() };
+        // SAFETY: The caller holds the node lock and each rewrite releases its borrow before undo or retry.
+        let node = unsafe { RMAPI_NODE_PTR.as_mut() };
         node.is_some_and(|node| crate::gsp_route::rewrite_dma_maps(node, source.gpu, source.client, source.handle))
     };
     let done = rewrite();

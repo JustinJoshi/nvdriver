@@ -14905,9 +14905,11 @@ mod tests {
             let block = make_video_block((1 + random(8)) * PAGE_64K, 1, 0, PAGE_64K);
             fail::set(Some("ScatterSegment"));
             let probes: std::vec::Vec<_> = (0..SEQS)
-                .map(|i| table.fits_after(first.wrapping_add(i), 7, &block, &region, true, geom))
+                .map(|i| {
+                    table.fits_after(first.wrapping_add(i), 7, &block, &region, PteKindArch::Turing, geom)
+                })
                 .collect();
-            let got = table.earliest_unblock(7, &block, &region, true, geom);
+            let got = table.earliest_unblock(7, &block, &region, PteKindArch::Turing, geom);
             fail::set(None);
             let at = probes.iter().position(|p| *p != Ok(false)).unwrap();
             let want = probes[at].map(|_| Some(first.wrapping_add(at as u32)));
