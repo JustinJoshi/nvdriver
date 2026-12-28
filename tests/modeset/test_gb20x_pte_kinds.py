@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ROUTE = ROOT / "src/nvidia/kernel/gsp_route.rs"
 GA10X = ROOT / "src/nvidia/kernel/ga10x.rs"
 MEMORY = ROOT / "src/nvidia/src/rmapi/memory.rs"
+PROFILE = ROOT / "src/nvidia/src/gpu/gsp_resource_profile.rs"
 
 
 def fn_body(src, name):
@@ -79,7 +80,7 @@ class Gb20xPteKinds(unittest.TestCase):
             re.S,
         )
         self.assertIsNotNone(unpin)
-        self.assertIn("clear_force_compressed_map(p.gpu, backing)", unpin.group(0))
+        self.assertIn("clear_force_compressed_map(gpu, backing)", unpin.group(0))
 
     def test_pte_kind_arch_splits_gb20x_and_gb20b(self):
         ga10x = GA10X.read_text()
