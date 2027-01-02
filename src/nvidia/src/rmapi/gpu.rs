@@ -16688,12 +16688,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::INVALID_OBJECT_PARENT;
         };
         let (region, kind_arch, geom) = match self.gpus.facts_mut(gpu_id) {
-            Some(facts) if facts.boot0 != 0 => (
-                facts.video,
-                facts.pte_kind_arch(),
-                facts.page_geometry(),
+            Some(facts) if facts.boot0 != 0 => {
+                (facts.video, facts.pte_kind_arch(), facts.page_geometry())
+            }
+            _ => (
+                None,
+                memory::PteKindArch::Legacy,
+                memory::PageGeometry::V2_DEFAULT,
             ),
-            _ => (None, memory::PteKindArch::Legacy, memory::PageGeometry::V2_DEFAULT),
         };
         let Some(region) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
@@ -16845,9 +16847,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             },
         );
         if rc == status::OK {
-            self.classes
-                .memory
-                .track_video(object.client, object.handle, params, kind_arch.is_turing_plus());
+            self.classes.memory.track_video(
+                object.client,
+                object.handle,
+                params,
+                kind_arch.is_turing_plus(),
+            );
             copy_block(&mut params[..memory::PARAMS], &reply);
         } else {
             self.classes.memory.free_scatter_id(granted.scatter_id);
@@ -16866,9 +16871,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let (kind_arch, geom) = self
             .gpus
             .facts_mut(device.gpu_id)
-            .map_or((memory::PteKindArch::Legacy, memory::PageGeometry::V2_DEFAULT), |f| {
-                (f.pte_kind_arch(), f.page_geometry())
-            });
+            .map_or(
+                (
+                    memory::PteKindArch::Legacy,
+                    memory::PageGeometry::V2_DEFAULT,
+                ),
+                |f| (f.pte_kind_arch(), f.page_geometry()),
+            );
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
         let request = match memory::system_for_geom(&mut reply, kind_arch, geom) {
@@ -17087,9 +17096,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let (kind_arch, geom) = self
             .gpus
             .facts_mut(device.gpu_id)
-            .map_or((memory::PteKindArch::Legacy, memory::PageGeometry::V2_DEFAULT), |f| {
-                (f.pte_kind_arch(), f.page_geometry())
-            });
+            .map_or(
+                (
+                    memory::PteKindArch::Legacy,
+                    memory::PageGeometry::V2_DEFAULT,
+                ),
+                |f| (f.pte_kind_arch(), f.page_geometry()),
+            );
         let target_space_pdb =
             self.classes
                 .resolve_space_pdb(object.client, handle, device.handle, 0);

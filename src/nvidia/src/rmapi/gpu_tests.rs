@@ -40440,6 +40440,22 @@ mod pr10_tests {
         }
     }
 
+    /// The request after `before` records wrote one mapping: `backing` at `va` with `kind`.
+    fn assert_new_vram_map(
+        eng: &TestEngine,
+        before: usize,
+        va: u64,
+        backing: crate::rmapi::memory::Backing,
+        kind: u8,
+    ) {
+        let crate::rmapi::memory::Backing::Video { offset, .. } = backing else {
+            panic!("{backing:?} is not video memory");
+        };
+        assert_eq!(eng.vram_maps.len(), before + 1, "one new mapping record");
+        let (_, _, map_va, phys, map_kind, _, _) = eng.vram_maps[before];
+        assert_eq!((map_va, phys, map_kind), (va, offset, kind));
+    }
+
     #[test]
     fn blackwell2_gb203_vid_heap_depth_kinds_and_force_compressed_dma_latch() {
         let mut node = Box::new(Node::new());
@@ -40622,6 +40638,8 @@ mod pr10_tests {
             (st, u64::from_le_bytes(req[0x30..0x38].try_into().unwrap()))
         };
 
+        let backing_of = |node: &Node, h: u32| node.classes.memory.find(cl, h).unwrap().backing;
+
         // Zero-length map (offset == mem.size, req_len == 0) with bit 30 installs no PTEs
         // and must NOT latch the physical backing.
         let mut zero_req = [0u8; 64];
@@ -40793,6 +40811,7 @@ mod pr10_tests {
         whole_req[0x10..0x18].copy_from_slice(&0u64.to_le_bytes());
         whole_req[0x18..0x20].copy_from_slice(&0u64.to_le_bytes()); // req_len == 0 -> map full 64 KiB
         whole_req[0x20..0x24].copy_from_slice(&0x0000_0008u32.to_le_bytes());
+        let before = eng.vram_maps.len();
         assert_eq!(
             run_escape(
                 &mut node,
@@ -40805,9 +40824,11 @@ mod pr10_tests {
             ),
             status::OK.0
         );
-        assert_eq!(eng.vram_maps.last().unwrap().4, 0x08);
+        let va = u64::from_le_bytes(whole_req[0x30..0x38].try_into().unwrap());
+        assert_new_vram_map(&eng, before, va, backing_of(&node, h_phys_conflict), 0x08);
 
         // (b) Remap at the same VA with ENABLE_FORCE_COMPRESSED_MAP_TRUE (0x4000_0208) -> 0x08.
+        let before = eng.vram_maps.len();
         let (st, _) = map_dma(
             &mut node,
             &mut os,
@@ -40819,10 +40840,11 @@ mod pr10_tests {
             va_main,
         );
         assert_eq!(st, status::OK.0);
-        assert_eq!(eng.vram_maps.last().unwrap().4, 0x08);
+        assert_new_vram_map(&eng, before, va_main, h_phys_backing, 0x08);
 
         // (c) Subsequent map into depth virtual handle without bit 30 -> 0x08 via sticky latch.
-        let (st, _) = map_dma(
+        let before = eng.vram_maps.len();
+        let (st, va) = map_dma(
             &mut node,
             &mut os,
             &mut eng,
@@ -40833,7 +40855,7 @@ mod pr10_tests {
             0,
         );
         assert_eq!(st, status::OK.0);
-        assert_eq!(eng.vram_maps.last().unwrap().4, 0x08);
+        assert_new_vram_map(&eng, before, va, h_phys_backing, 0x08);
 
         // (d) Duped physical handle shares the same latch.
         let mut dup_req = [0u8; 28];
@@ -40854,7 +40876,8 @@ mod pr10_tests {
             ),
             status::OK.0
         );
-        let (st, _) = map_dma(
+        let before = eng.vram_maps.len();
+        let (st, va) = map_dma(
             &mut node,
             &mut os,
             &mut eng,
@@ -40865,7 +40888,7 @@ mod pr10_tests {
             0,
         );
         assert_eq!(st, status::OK.0);
-        assert_eq!(eng.vram_maps.last().unwrap().4, 0x08);
+        assert_new_vram_map(&eng, before, va, h_phys_backing, 0x08);
 
         // 4. PLC-disabled compressible backing (0x09) upgrades to 0x09 on bit 30 and follow-up.
         let h_phys_noplc = 0x6000_0104u32;
@@ -40892,7 +40915,8 @@ mod pr10_tests {
         );
         assert_eq!(st, status::OK.0);
         assert_eq!(eng.vram_maps.last().unwrap().4, 0x09);
-        let (st, _) = map_dma(
+        let before = eng.vram_maps.len();
+        let (st, va) = map_dma(
             &mut node,
             &mut os,
             &mut eng,
@@ -40903,7 +40927,7 @@ mod pr10_tests {
             0,
         );
         assert_eq!(st, status::OK.0);
-        assert_eq!(eng.vram_maps.last().unwrap().4, 0x09);
+        assert_new_vram_map(&eng, before, va, backing_of(&node, h_phys_noplc), 0x09);
 
         // 5. Freeing h_phys while h_phys_dup (or an export pin) still references the backing
         //    preserves the latch; freeing the last reference clears it *before* reallocation.

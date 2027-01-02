@@ -91,8 +91,12 @@ class Gb20xPteKinds(unittest.TestCase):
         )
         assert m is not None, "pte_kind_arch() not found"
         body = m.group(1)
-        self.assertIn("ArchFamily::Blackwell2", body)
-        self.assertIn("PteKindArch::for_blackwell2_impl", body)
+        self.assertRegex(
+            body,
+            r"if p\.family == ArchFamily::Blackwell2\s*=>\s*\{?\s*PteKindArch::for_blackwell2_impl\(",
+            "the Blackwell2 guard must select for_blackwell2_impl",
+        )
+        self.assertRegex(body, r"_\s*=>\s*PteKindArch::Turing\b")
         mem = MEMORY.read_text()
         m2 = re.search(
             r"pub const fn for_blackwell2_impl\(implementation: u32\) -> Self \{(.*?)\n    \}",

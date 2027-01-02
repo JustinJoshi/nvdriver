@@ -8341,8 +8341,11 @@ fn prepare_ga10x_dma_map(
 
 /// A peer already owns the layout. Reject a depth/stencil kind that the mapping GPU
 /// would have replaced at allocation time. Relabeling it could change how the bytes are read (SD-52).
+/// The check is on the kind that the leaf writer makes of `kind` ([`ga10x_kind`]: Volta's 0xfe and 0xca are translated).
 pub(crate) fn uvm_peer_kind_supported(target: u32, kind: u8) -> bool {
-    ga10x::get(target).is_none_or(|g| nv_rs_core::rmapi::memory::is_supported_kind_for_arch(g.pte_kind_arch(), kind))
+    let leaf_kind = (ga10x_kind((u64::from(kind) << 56) | 1, false) >> 56) as u8;
+    ga10x::get(target)
+        .is_none_or(|g| nv_rs_core::rmapi::memory::is_supported_kind_for_arch(g.pte_kind_arch(), leaf_kind))
 }
 
 /// The PTE kind for mapping on `target` a memory object of `owner` whose allocation recorded `kind`: what
