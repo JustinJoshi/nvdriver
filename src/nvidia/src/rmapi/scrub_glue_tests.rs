@@ -387,7 +387,7 @@ fn a_request_that_may_not_wait_leaves_everything_as_it_was() {
             geom,
             wait,
         )
-            .map_err(|st| (st, block == video_block()))
+        .map_err(|st| (st, block == video_block()))
     };
     let mut wait = gpu::ScrubWait::Outside;
     assert_eq!(
